@@ -1,11 +1,23 @@
 # The Specialist release and test guide
 
+This guide describes the previous implementation on `project3-before-rewrite` at `5087c3c`. Its commands run from the fallback checkout.
+
 The [November 16 team brief](monday-2026-11-16/README.md) is the acceptance
 baseline. Use the customer-facing shopping chat for live recommendations and the
 coursework workbench for sandbox approvals and receipts. Reviewers can open
 **Support tickets** in the workbench for the secondary fixture-based ticket flow.
 
 ## Try the shopping chat
+
+The November 19 conversation reliability update (`docs/conversational-assistant.md` in the fallback checkout) documents
+the corrected requirement updates, product explanations, persistent message history,
+bounded research advice, and current acceptance results. The earlier measured runs
+below remain historical evidence.
+
+The five shopping improvements (`docs/shopping-advice.md` in the fallback checkout) cover workload preferences,
+selectable verified alternatives, French/mixed refinements, evidence and unknowns,
+and connection checks with saved-request recovery. Before a demo, run
+`python -m specialist --check` or use **Connections and setup** in the chat.
 
 1. Start `python -m specialist` and open the [shopping chat](http://127.0.0.1:8767/shop/).
 2. Ask for a black laptop with at least 16 GB of RAM under 2,500 TND. Confirm
@@ -21,7 +33,7 @@ coursework workbench for sandbox approvals and receipts. Reviewers can open
 
 ## Setup and modes
 
-Follow the [README setup](../README.md) from a clean checkout. Start Ollama
+Follow the Project 3 README setup in the fallback checkout. Start Ollama
 and run `python -m specialist --catalog fixture` from Project 3 for this
 reproducible test. Enter the customer
 passcode printed by the server at `http://127.0.0.1:8767/customer/`.
@@ -42,6 +54,7 @@ both profiles. Keep the workbench on your machine.
 | `--planner rules` | Run the original deterministic laptop and monitor flow without Ollama. |
 | `--port 8768` | Run a second profile on a separate port. |
 | `--data-dir path` | Use a separate directory for cases, local SQL, and metrics. |
+| `--check` | Report installation, selected local model, and catalog readiness without starting the server. |
 | `--sandbox supabase` | Connect to a dedicated sandbox after applying the schema, seed, and migrations 002–005. Set `SUPABASE_URL`, `SUPABASE_SANDBOX_URL`, and the server-side `SUPABASE_KEY`. |
 
 Tunisianet supplies the live catalog because MYTEK's published robots rules
@@ -123,7 +136,7 @@ The results below record the earlier refactor and coursework acceptance runs.
 | SQL suite | 12 checks passed against the project's schema and migrations. |
 | Secondary support and order workflow | 45 offline scenarios passed. |
 | Fixed / adaptive / adaptive plus verifier | 14/30, 11/30 and 30/30 correct. The verifier mode produced zero false positives. |
-| Local Ministral model | [8/8 scenarios](../evaluation/reference/specialist-local-model.json), zero false positives, p50 6.51 s and p95 34.53 s. |
+| Local Ministral model | 8/8 scenarios (`evaluation/reference/specialist-local-model.json` in the fallback checkout), zero false positives, p50 6.51 s and p95 34.53 s. |
 | Browser workbench | The refactored launcher completed a customer request using Ollama, reviewer approval, and two confirmed local SQL receipts in Chromium. |
 | Live catalog | The workbench inspected one laptop and three monitors from Tunisianet. The listings did not establish a shared connection, so the case stopped before approval. |
 | Clean export | A fresh Python environment and Node install from the refactored files, the launcher, the full Python suite and a local reset succeeded. |
