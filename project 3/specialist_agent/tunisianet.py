@@ -1,0 +1,426 @@
+"""Extract public catalog evidence from HTML supplied by a browser or a fixture."""
+
+import re
+from decimal import Decimal
+from hashlib import sha256
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+
+from bs4 import BeautifulSoup, Tag
+
+from .attributes import labeled_fact
+from .contracts import (
+    CATALOG_HOST,
+    Evidence,
+    Offer,
+    PageObservation,
+    PageRead,
+    check_catalog_url,
+)
+
+BASE_URL = f"https://{CATALOG_HOST}"
+SSD_CATEGORY = "/379-disques-ssd"
+INTERNAL_DRIVES = "/669-disques-internes"
+SEARCH = "/recherche"
+CATALOG = "/2-accueil"
+_LISTING = re.compile(
+    r"/(?:[1-9][0-9]*[-_][a-z0-9_%.-]+|recherche|fabricants|fournisseurs|nouveaux-produits|promotions|meilleures-ventes)",
+    re.I,
+)
+_PRODUCT = re.compile(r"/(?:[a-z0-9_%.-]+/)*([1-9][0-9]*)-[a-z0-9_%.-]+\.html", re.I)
+_SORT = re.compile(
+    r"product\.(?:price|name|position|date_add|quantity|random|sales)\.(?:asc|desc)"
+)
+_MARKETING_STOCK = {
+    "instock": True,
+    "outofstock": False,
+    "preorder": False,
+    "backorder": False,
+    "soldout": False,
+}
+_FORM = re.compile(r"\bM[.\s-]*2[\s-]*(2230|2242|2260|2280|22110)\b", re.I)
+_TWO_HALF = re.compile(r'\b2[.,]5\s*(?:"|″|pouces?\b|inch\b)', re.I)
+_CAPACITY = re.compile(
+    r"(?<![a-z0-9])(\d{1,7}(?:[.,]\d{1,3})?)\s*(to|tb|go|gb)\b(?!\s*/)", re.I
+)
+_PRICE = re.compile(r"\d{1,9}(?:[.,]\d{1,3})?")
+_SPEC_LABELS = {
+    "capacity_gb": re.compile(r"^capacit[ée]\b", re.I),
+    "interface": re.compile(r"^interfaces?\b", re.I),
+    "form_factor": re.compile(
+        r"^(?:facteur de forme|format(?: de disque)?|type)\b", re.I
+    ),
+}
+
+
+def page_target(value: str, *, base: str = BASE_URL) -> str | None:
+    """Canonicalize public Tunisianet catalog URLs."""
+    try:
+        url = urljoin(base, value)
+        parts = urlsplit(url)
+        check_catalog_url(parts._replace(fragment="").geturl())
+    except ValueError:
+        return None
+    if any(segment in {".", ".."} for segment in parts.path.split("/")) or re.search(
+        r"%2f|%5c|%2e|%25", parts.path, re.I
+    ):
+        return None
+    if _PRODUCT.fullmatch(parts.path):
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    if parts.path == "/":
+        parts = parts._replace(path=CATALOG)
+    if not _LISTING.fullmatch(parts.path):
+        return None
+    parameters = (
+        dict(parse_qsl(parts.query, max_num_fields=25))
+        if parts.query.count("&") < 25
+        else {}
+    )
+    query = {}
+    if parts.path == SEARCH:
+        search = " ".join(parameters.get("s", "").split())
+        if not search or len(search) > 120:
+            return None
+        query["s"] = search
+    order = parameters.get("order", "")
+    if _SORT.fullmatch(order):
+        query["order"] = order
+    facets = parameters.get("q", "")
+    if facets and len(facets) <= 500 and all(ord(char) >= 32 for char in facets):
+        query["q"] = facets
+    page = parameters.get("page", "")
+    if re.fullmatch(r"[1-9]\d{0,3}", page) and page != "1":
+        query["page"] = page
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
+
+
+def listing_id(url: str) -> str | None:
+    match = _PRODUCT.fullmatch(urlsplit(url).path)
+    return match[1] if match else None
+
+
+def _text(tag: Tag) -> str:
+    return " ".join(tag.get_text(" ", strip=True).split())
+
+
+def _price(text: str) -> int | None:
+    amount = re.sub(r"\s*(?:TND|DT)$", "", text.strip(), flags=re.I)
+    if re.fullmatch(r"\d{1,3}(?:\s\d{3})+(?:[.,]\d{1,3})?", amount):
+        amount = re.sub(r"\s", "", amount)
+    if re.fullmatch(r"\d{1,3}(?:\.\d{3})+,\d{1,3}", amount):
+        amount = amount.replace(".", "")
+    if not _PRICE.fullmatch(amount):
+        return None
+    return int(Decimal(amount.replace(",", ".")) * 1000)
+
+
+def _spec_value(field: str, value: str) -> int | str | None:
+    if field == "capacity_gb":
+        sizes = set()
+        for number, unit in _CAPACITY.findall(value):
+            size = Decimal(number.replace(",", ".")) * (
+                1000 if unit.lower() in {"to", "tb"} else 1
+            )
+            if size > 0 and size == size.to_integral_value():
+                sizes.add(int(size))
+        return next(iter(sizes)) if len(sizes) == 1 else None
+    if field == "interface":
+        interfaces = {
+            name for name in ("NVMe", "SATA") if re.search(rf"\b{name}\b", value, re.I)
+        }
+        return next(iter(interfaces)) if len(interfaces) == 1 else None
+    variants = {f"M.2 {size}" for size in _FORM.findall(value)}
+    if _TWO_HALF.search(value):
+        variants.add("2.5-inch")
+    return next(iter(variants)) if len(variants) == 1 else None
+
+
+def _availability(text: str) -> str | None:
+    label = text.casefold().rstrip(" .!").rsplit(":", 1)[-1].strip()
+    if label in {"en stock", "disponible", "disponible en ligne", "en stock en ligne"}:
+        return "in_stock"
+    if label == "sur commande":
+        return "on_order"
+    if label == "en arrivage":
+        return "arriving"
+    if label in {
+        "hors stock",
+        "rupture de stock",
+        "en rupture de stock",
+        "épuisé",
+        "indisponible",
+        "non disponible",
+    }:
+        return "unavailable"
+    return None
+
+
+def _spec_texts(region: Tag) -> list[str]:
+    snippets = []
+    for row in region.select(
+        "#description table tr, #product-details table tr, .product-features table tr"
+    ):
+        cells = row.find_all(("th", "td"), recursive=False)
+        if len(cells) == 2:
+            snippets.append(f"{_text(cells[0])} : {_text(cells[1])}")
+    for term in region.select(".product-features dt"):
+        value = term.find_next_sibling("dd")
+        if value is not None:
+            snippets.append(f"{_text(term)} : {_text(value)}")
+    for description in region.select(
+        "[id^='product-description-short'], [itemprop='description']"
+    ):
+        snippets.extend(re.split(r"\s+[-–—]\s+|\s*[\r\n]+\s*", _text(description)))
+    return snippets
+
+
+def _offer(
+    region: Tag,
+    title: str,
+    url: str,
+    product_id: str,
+    observation: PageObservation,
+    *,
+    detail: bool,
+) -> Offer:
+    evidence: dict[str, Evidence] = {}
+    source = "detail" if detail else "listing"
+
+    def add(field: str, value: int | str | bool | None, excerpt: str) -> None:
+        if value is None:
+            return
+        identity = f"{product_id}|{source}|{observation.action_id}|{observation.captured_at.isoformat()}|{field}|{value}|{excerpt}"
+        evidence_id = sha256(identity.encode("utf-8")).hexdigest()[:24]
+        evidence[evidence_id] = Evidence(
+            id=evidence_id,
+            field=field,
+            value=value,
+            excerpt=excerpt[:400],
+            url=observation.url,
+            captured_at=observation.captured_at,
+            source=source,
+            observation_id=observation.action_id,
+        )
+
+    price_rules = (
+        ".current-price [itemprop='price'], .product-prices [itemprop='price'], .current-price .current-price-value"
+        if detail
+        else ".product-price-and-shipping [itemprop='price'], .product-price-and-shipping .price, .current-price .price"
+    )
+    for price in region.select(price_rules):
+        text = _text(price)
+        if text:
+            add("price_millimes", _price(text), text)
+        if _price(text) is None and price.get("content"):
+            label = f"{price['content']} TND"
+            add("price_millimes", _price(label), label)
+    for stock in region.select(
+        "#stock_availability, #product-availability, [itemprop='availability']"
+    ):
+        text = _text(stock)
+        status = _availability(text)
+        if status is None:
+            marker = str(stock.get("href") or stock.get("content") or "")
+            schema_status = marker.rsplit("/", 1)[-1].casefold()
+            if schema_status in {"preorder", "backorder"}:
+                status = "on_order"
+            elif schema_status in _MARKETING_STOCK:
+                status = (
+                    "in_stock" if _MARKETING_STOCK[schema_status] else "unavailable"
+                )
+            text = text or marker
+        if status is not None:
+            add("availability", status, text)
+            add("in_stock", status == "in_stock", text)
+
+    specs = list(dict.fromkeys(_spec_texts(region)))[:160]
+    references = set()
+    for snippet in specs:
+        if fact := labeled_fact(snippet):
+            key, value = fact
+            add(f"spec_{key}", value, snippet)
+            if key == "reference":
+                references.add(value)
+    for label, selector in (
+        ("reference", "[itemprop='sku'], [itemprop='mpn'], .product-reference span"),
+        ("brand", "[itemprop='brand'] [itemprop='name'], [itemprop='brand'][content]"),
+    ):
+        for node in region.select(selector):
+            value = _text(node) or str(node.get("content", ""))
+            if value:
+                add(f"spec_{label}", value, value)
+                if label == "reference":
+                    references.add(value)
+    if detail:
+        identity = "\n".join([title, *sorted(references)])
+        add("product_title", identity, title)
+
+    for field, label in (
+        _SPEC_LABELS.items() if "/disques-ssd/" in urlsplit(url).path else ()
+    ):
+        labeled = [snippet for snippet in specs if label.match(snippet)]
+        facts = {
+            (value, snippet)
+            for snippet in labeled
+            if (value := _spec_value(field, snippet)) is not None
+        }
+        if facts:
+            for value, snippet in sorted(facts):
+                add(field, value, snippet)
+        elif not labeled:
+            add(field, _spec_value(field, title), title)
+    return Offer(
+        listing_id=product_id,
+        title=title,
+        url=url,
+        evidence=tuple(evidence.values()),
+        detail_observed_at=observation.captured_at if detail else None,
+        detail_observation_id=observation.action_id if detail else None,
+    )
+
+
+def _parse_detail(
+    soup: BeautifulSoup, target: str, observation: PageObservation
+) -> PageRead:
+    page = soup.select_one("main") or soup
+    excluded = (
+        "article[data-id-product], .product-miniature, .product-accessories, "
+        ".related-products, .crossselling, .featured-products"
+    )
+    secondary = {id(node) for node in page.select(excluded)}
+    heading = next(
+        (
+            node
+            for node in page.select("h1[itemprop='name'], h1.product-head1")
+            if not any(id(parent) in secondary for parent in node.parents)
+        ),
+        None,
+    )
+    if heading is None or not (title := _text(heading)):
+        return PageRead(outcome="unsupported_page")
+    product_id = listing_id(target)
+    canonical = soup.select_one("link[rel='canonical'][href]")
+    if canonical is not None:
+        actual = page_target(str(canonical["href"]), base=target)
+        if actual is None or listing_id(actual) != product_id:
+            return PageRead(outcome="unsupported_page")
+        target = actual
+    # Search results, recommendations and embedded product cards must never
+    # contribute a price or stock marker to the primary product.
+    product_regions = page.select("[itemtype$='/Product'], [data-id-product]")
+    ancestors = {id(parent) for parent in heading.parents}
+    root = next(
+        (
+            node
+            for node in product_regions
+            if id(node) in ancestors
+            and (
+                node.get("itemtype", "").endswith("/Product")
+                or str(node.get("data-id-product")) == product_id
+            )
+        ),
+        page,
+    )
+    for node in root.select(excluded + ", [itemtype$='/Product'], [data-id-product]"):
+        if node.parent is None or id(node) in ancestors:
+            continue
+        if node.get("data-id-product") == product_id and id(node) not in secondary:
+            continue
+        node.decompose()
+    return PageRead(
+        outcome="parsed",
+        offers=(_offer(root, title, target, product_id, observation, detail=True),),
+    )
+
+
+def _parse_listing(
+    soup: BeautifulSoup, target: str, observation: PageObservation
+) -> PageRead:
+    region = soup.select_one("#js-product-list, .products.product-list, .products.row")
+    cards = (
+        region.select("article[data-id-product], .product-miniature[data-id-product]")
+        if region
+        else []
+    )
+    if not cards:
+        if urlsplit(target).path == SEARCH and soup.select_one(
+            "#products .page-not-found .search-widget"
+        ):
+            return PageRead(outcome="empty")
+        content = soup.select_one("#products") or region
+        if soup.select_one(
+            "#product-search-no-matches, #js-product-list .no-products"
+        ) or (
+            content
+            and re.search(
+                r"\b(?:aucun produit|aucun résultat|il y a 0 produits?)\b",
+                _text(content),
+                re.I,
+            )
+        ):
+            return PageRead(outcome="empty")
+        return PageRead(outcome="unsupported_page")
+    offers = {}
+    usable_markup = False
+    for card in cards:
+        link = card.select_one(".product-title a[href], [itemprop='name'] a[href]")
+        if link is None or not (title := _text(link)):
+            continue
+        usable_markup = True
+        url = page_target(str(link["href"]), base=target)
+        product_id = listing_id(url) if url else None
+        if (
+            product_id is None
+            or url is None
+            or str(card["data-id-product"]) != product_id
+        ):
+            continue
+        candidate = _offer(card, title, url, product_id, observation, detail=False)
+        previous = offers.get(product_id)
+        if previous:
+            evidence = {
+                item.id: item for item in (*previous.evidence, *candidate.evidence)
+            }
+            candidate = candidate.model_copy(
+                update={"evidence": tuple(evidence.values())}
+            )
+        offers[product_id] = candidate
+    if not usable_markup:
+        return PageRead(outcome="unsupported_page")
+    parts = urlsplit(target)
+    scope = dict(parse_qsl(parts.query))
+    scope.pop("page", None)
+    next_pages = []
+    for link in soup.select(
+        ".pagination a[rel='next'][href], a.next[href], link[rel='next'][href]"
+    ):
+        url = page_target(str(link["href"]), base=target)
+        if url is None or url == target:
+            continue
+        next_parts = urlsplit(url)
+        parameters = dict(parse_qsl(next_parts.query))
+        next_page = parameters.pop("page", None)
+        if (
+            next_parts.path == parts.path
+            and parameters == scope
+            and next_page is not None
+        ):
+            next_pages.append(url)
+    return PageRead(
+        outcome="parsed" if offers else "unsupported_page",
+        offers=tuple(offers.values()),
+        next_pages=tuple(dict.fromkeys(next_pages)),
+    )
+
+
+def parse_page(observation: PageObservation) -> PageRead:
+    if observation.error:
+        return PageRead(outcome=observation.error)
+    target = page_target(observation.url)
+    if target is None:
+        return PageRead(outcome="unsupported_page")
+    soup = BeautifulSoup(observation.html, "html.parser")
+    if soup.select_one("#challenge-form, #cf-challenge-running"):
+        return PageRead(outcome="blocked")
+    if listing_id(target):
+        return _parse_detail(soup, target, observation)
+    return _parse_listing(soup, target, observation)

@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>The Specialist</title>
+  <link rel="stylesheet" href="panel.css">
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></div>
+    <h1>The Specialist</h1>
+    <button type="button" class="connection" id="show-connection" data-online="false">
+      <i aria-hidden="true"></i><span>Connect</span>
+    </button>
+  </header>
+  <nav class="navigation" aria-label="Workspace">
+    <button data-view="research" type="button" aria-controls="research" aria-pressed="true">Chat</button>
+    <button data-view="cart" type="button" aria-controls="cart" aria-pressed="false">Cart <span id="nav-quantity" hidden></span></button>
+    <button data-view="graph" type="button" aria-controls="graph" aria-pressed="false">LangGraph</button>
+  </nav>
+
+  <main>
+    <p id="error" class="notice error" role="alert" hidden></p>
+    <section id="research" aria-label="Shopping chat">
+      <div id="conversation" class="conversation">
+        <div id="welcome" class="welcome">
+          <h2>What are you looking for<br>on Tunisianet?</h2>
+          <p>Describe what you need or paste a product link.</p>
+        </div>
+        <div id="messages" class="messages" role="log" aria-live="polite" aria-label="Conversation"></div>
+        <div id="case-progress" class="run-line" hidden>
+          <span class="run-dot" aria-hidden="true"></span>
+          <span id="case-status" role="status"></span>
+          <button type="button" class="text-action" id="continue" hidden>Resume</button>
+          <button type="button" class="text-action" id="cancel" hidden>Stop</button>
+        </div>
+      </div>
+      <div class="composer-area">
+        <form id="chat-form" class="composer">
+          <textarea id="chat-text" rows="1" maxlength="1200" placeholder="Message The Specialist" aria-label="Message The Specialist" required></textarea>
+          <button class="send" id="send-message" type="submit" aria-label="Send message">↑</button>
+        </form>
+        <div class="composer-foot">
+          <button type="button" class="text-action" id="new-chat" hidden>New chat</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="cart" aria-labelledby="cart-title" hidden>
+      <div class="section-heading">
+        <div><h2 id="cart-title">Your cart</h2><p class="subhead" id="cart-status" role="status">Waiting for a cart read.</p></div>
+        <button class="button secondary" type="button" id="refresh-cart">Refresh</button>
+      </div>
+      <div id="cart-items"></div>
+      <div id="cart-summary" hidden></div>
+      <p id="checkout-guide" class="notice" hidden></p>
+      <div class="actions cart-actions">
+        <button class="button primary" type="button" id="checkout" disabled>Continue to checkout</button>
+        <button class="button secondary" type="button" id="open-cart">Open Tunisianet cart</button>
+      </div>
+    </section>
+
+    <section id="graph" aria-labelledby="graph-title" hidden>
+      <h2 id="graph-title">Execution trace</h2>
+      <label class="run-label" for="runs">Run</label>
+      <select id="runs" disabled></select>
+      <p id="graph-empty" class="subhead">Search the catalog or open Cart to see a run here.</p>
+      <div class="surface trace" id="trace" hidden>
+        <div id="topology"></div>
+        <label for="graph-step" class="inline spread"><span>Checkpoint</span><span id="step-count" class="count"></span></label>
+        <input type="range" id="graph-step" min="0" max="0" value="0">
+        <p id="step-detail" aria-live="polite"></p>
+      </div>
+    </section>
+  </main>
+  <script type="module" src="panel.js"></script>
+</body>
+</html>

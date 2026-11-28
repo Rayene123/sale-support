@@ -1,5 +1,30 @@
 # Project 3 — The Specialist rewrite
 
+The Specialist is a Chrome side-panel assistant for the Tunisianet catalog. A single
+LangGraph workflow coordinates product searches, verified answers, cart reads, and
+checkout review. The local language model interprets requests and chooses how to present
+verified answers. The native host starts from Chrome.
+
+## Run on Windows
+
+1. Open PowerShell in this directory and run:
+   `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\Install-Specialist.ps1`
+2. Open `chrome://extensions`, enable Developer mode, and load or reload the
+   [chrome-extension](chrome-extension/) folder.
+3. Open The Specialist and select **Connect**. Try “Find me a laptop under two thousand
+   dinars” and open **View trace** to follow the catalog checks.
+
+The default local model is `qwen3.5:9b`. Start Ollama to use it. Pass
+`-ResponseModel <installed-model>` to the installer to select another local model.
+Built-in request parsing handles supported shopping phrases when Ollama is unavailable.
+
+## Check the application
+
+Run `python -m pip install -r requirements-dev.txt`, `python -m pytest -q`, and
+`node --test tests/test_extension_worker.mjs` from this directory.
+
+## Team briefs
+
 Start with the four role briefs and the shared requirements and contracts in the [November 16 team brief](docs/monday-2026-11-16/README.md).
 
 | Person | Responsibility | Role brief |

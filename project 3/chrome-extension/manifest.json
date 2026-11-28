@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "The Specialist",
+  "description": "Research Tunisianet products and review your live cart with LangGraph.",
+  "version": "0.5.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArMYGt+3USC6hOdk25jxy3LywzH74CA6t7XMMPeV/96tmutI3944ZZUhR0e8sxha4dot8koUzpZRdlk0mRMJHTOkf7+9eRYnXQyTSRv+FsHAygYX4ER9+D7KcRpQM5gzY0BG5fuKfJ44hwQT64AyQVbk9WrrYvui/spIvKdHisMXqbKpOTuy/euRGZs4uEDDjQvO4rd03FTWarZySJ0uNhW6HL3bMJkSwwkfbESokURhcmlUFNGLEzc2BgnTj5QE45Ql7e9XHaO+b4q6ryProiFk2qACrmgd5ZkJC3dOKJXapNL3FnQGUibZztnPF2xlhF8ILJr68cZ5jLGSwJkTRnwIDAQAB",
+  "minimum_chrome_version": "116",
+  "permissions": ["sidePanel", "scripting", "storage", "nativeMessaging"],
+  "host_permissions": ["https://www.tunisianet.com.tn/*"],
+  "background": {"service_worker": "background.js", "type": "module"},
+  "icons": {
+    "16": "icons/specialist-16.png",
+    "32": "icons/specialist-32.png",
+    "48": "icons/specialist-48.png",
+    "128": "icons/specialist-128.png"
+  },
+  "action": {
+    "default_title": "Open The Specialist",
+    "default_icon": {"16": "icons/specialist-16.png", "32": "icons/specialist-32.png"}
+  },
+  "side_panel": {"default_path": "panel.html"}
+}
