@@ -6,6 +6,11 @@ from .attributes import words
 
 
 _MESSAGES = {
+    "add_to_cart": (
+        "I can't change your cart. Open the product on Tunisianet and use its Add to cart button.",
+        "Je ne peux pas modifier votre panier. Ouvrez le produit sur Tunisianet et utilisez son bouton Ajouter au panier.",
+        "لا يمكنني تعديل سلتك. افتح المنتج على Tunisianet واستخدم زر الإضافة إلى السلة.",
+    ),
     "pick": (
         "I'd pick {name} among the listings I verified{details}.",
         "Parmi les produits vérifiés, je choisirais {name}{details}.",

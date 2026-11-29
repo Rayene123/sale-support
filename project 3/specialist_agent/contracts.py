@@ -101,6 +101,10 @@ class Requirements(Contract):
     interface: Interface | None = None
     form_factor: FormFactor | None = None
     require_in_stock: bool = True
+    # A directed read fetches exactly the page the assistant asked for.
+    directed: bool = False
+    # Pages the assistant will read next, so the browser can load them now.
+    prefetch: tuple[CatalogURL, ...] = Field(default=(), max_length=6)
 
     @model_validator(mode="after")
     def consistent_price_range(self) -> "Requirements":
@@ -216,6 +220,12 @@ class Offer(Contract):
     listing_id: str
     title: str
     url: CatalogURL
+    # The product's own photo on the store, when the page showed one.
+    image_url: str | None = Field(
+        default=None,
+        max_length=512,
+        pattern=r"^https://www\.tunisianet\.com\.tn/[A-Za-z0-9_\-/%.]+\.(?:jpe?g|png|webp)$",
+    )
     evidence: tuple[Evidence, ...] = ()
     detail_observed_at: AwareDatetime | None = None
     detail_observation_id: str | None = None
@@ -225,6 +235,8 @@ class PageRead(Contract):
     outcome: PageError | Literal["parsed", "empty"]
     offers: tuple[Offer, ...] = ()
     next_pages: tuple[CatalogURL, ...] = ()
+    category_links: dict[CatalogURL, str] = Field(default_factory=dict)
+    price_filter: dict[str, str] | None = None
 
 
 class Finding(Contract):
@@ -249,6 +261,8 @@ class ResearchContext(Contract):
     findings: tuple[Finding, ...] = ()
     attempts: tuple[Attempt, ...] = ()
     next_pages: tuple[CatalogURL, ...] = ()
+    category_pages: tuple[CatalogURL, ...] = ()
+    remaining_reads: NonnegativeInt | None = None
 
 
 class Researcher(Protocol):

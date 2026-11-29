@@ -1,4 +1,5 @@
 import { STORE, CART, CHECKOUT, catalogUrl, catalogPatterns, captureInPage } from "./retailer.js";
+import { checkoutInPage } from "./checkout.js";
 
 const HOST = "com.specialist.langgraph";
 const STORE_TABS = "https://www.tunisianet.com.tn/*";
@@ -44,7 +45,7 @@ function nativeRequest(request) {
     const timeout = setTimeout(() => {
       waiting.delete(id);
       reject(new Error("Native request timed out."));
-    }, 32000);
+    }, 600000);
     waiting.set(id, { port, resolve, reject, timeout });
     try {
       port.postMessage({ ...request, id });
@@ -67,7 +68,7 @@ async function api(path, { body } = {}) {
   } catch (cause) {
     const detail = cause.message || "";
     if (/not found|forbidden|not registered/i.test(detail)) {
-      throw new Error("Chrome cannot find the Specialist host. Run Install-Specialist.ps1 once in Windows and reload The Specialist 0.5.0.");
+      throw new Error("Chrome cannot find the Specialist host. Run Install-Specialist.ps1 once in Windows and reload The Specialist.");
     }
     throw new Error("Chrome could not start the Specialist backend (" + detail + "). See .specialist/native-host.log if present.");
   }
@@ -136,8 +137,8 @@ async function runStep(caseId) {
   const fresh = action.operation !== "browse";
   const reuse = action.operation === "inspect" && action.reason !== "inspect_fresh_listing" &&
     action.reason !== "inspect_current_page" && !action.reason.startsWith("retry_");
-  function load(url) {
-    const canReuse = reuse;
+  // Pages loaded ahead of time are kept for the next case that asks for them.
+  function load(url, canReuse = reuse) {
     const recent = canReuse && recentDetails.get(url);
     if (recent) {
       cache.set(url, recent);
@@ -149,16 +150,19 @@ async function runStep(caseId) {
     })) };
     cache.set(url, item);
     if (canReuse) {
+      // Share the read while it is still loading, so a case that asks for the
+      // same page next waits for it instead of fetching it again.
+      recentDetails.set(url, item);
+      if (recentDetails.size > 24) recentDetails.delete(recentDetails.keys().next().value);
       void item.result.then(result => {
-        if (result.html) recentDetails.set(url, item);
-        if (recentDetails.size > 24) recentDetails.delete(recentDetails.keys().next().value);
+        if (!result.html && recentDetails.get(url) === item) recentDetails.delete(url);
       });
     }
     return item;
   }
   const read = (reuse && cache.get(action.url)?.result) || load(action.url).result;
   for (const url of current.prefetch_urls || []) {
-    if (!cache.has(url)) load(url);
+    if (!cache.has(url) && !recentDetails.has(url)) load(url, true);
   }
   const result = await read;
   cache.delete(action.url);
@@ -217,6 +221,80 @@ function processCart(checkout, prior, review) {
   return cartWork;
 }
 
+// The assistant may ask for the cart at any step of a turn.
+async function settleCart(turn) {
+  for (let reads = 0; turn.pending === "cart" && reads < 4; reads += 1) {
+    const started = performance.now();
+    const cart = await capture(CART, "cart");
+    turn = await api("/v1/turns/" + turn.turn_id + "/resume", {
+      body: { kind: "cart", html: cart.html ?? null, duration_ms: Math.round(performance.now() - started) },
+    });
+  }
+  return turn;
+}
+
+// ---- the agent's checkout -----------------------------------------------------
+// It runs on the checkout tab Tunisianet itself opened, one step at a time:
+// fill the step from the saved profile, press the step's Continue, wait for
+// the page, and stop at the payment step for the shopper's choice.
+
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+async function checkoutTab() {
+  const tabs = await chrome.tabs.query({ url: CHECKOUT + "*" });
+  return tabs.find(tab => tab.active) || tabs[0] || null;
+}
+
+async function settled(tabId, timeout = 20000) {
+  await pause(700);
+  for (const started = Date.now(); Date.now() - started < timeout; await pause(200)) {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab) return null;
+    if (tab.status === "complete") return tab;
+  }
+  return chrome.tabs.get(tabId).catch(() => null);
+}
+
+async function inCheckout(tabId, action, profile = null, choice = null) {
+  const [execution] = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: checkoutInPage,
+    args: [action, profile, choice],
+  });
+  return execution?.result || { error: "no_result" };
+}
+
+async function fillCheckout(profile, consent) {
+  const tab = await checkoutTab();
+  if (!tab) throw new Error("The Tunisianet checkout tab is not open. Press Buy it for me again.");
+  const done = [];
+  let last = null;
+  for (let round = 0; round < 8; round += 1) {
+    if (!(await settled(tab.id))) throw new Error("The checkout tab was closed.");
+    const result = await inCheckout(tab.id, "fill", profile, { consent });
+    if (result.error === "not_checkout") throw new Error("The checkout tab left the Tunisianet checkout.");
+    if (result.step === "payment" || result.needs?.length || result.error || !result.clicked) return { ...result, done };
+    // The same step twice means the page refused what was sent: show its message.
+    if (last === result.step) return { ...result, clicked: false, needs: result.errors.length ? result.errors : ["Check this step on the page"], done };
+    last = result.step;
+    done.push(result.step);
+  }
+  return { ...(await inCheckout(tab.id, "read")), done };
+}
+
+async function placeOrder(payment, consent) {
+  const tab = await checkoutTab();
+  if (!tab) throw new Error("The Tunisianet checkout tab is not open.");
+  const result = await inCheckout(tab.id, "place", null, { payment, consent });
+  if (!result.placed) return result;
+  const after = await settled(tab.id, 30000);
+  const url = after?.url || "";
+  // Without the tabs permission another site's address is hidden: that is the bank's payment page.
+  if (url.startsWith(STORE) && /confirmation/i.test(url)) return { status: "placed", url };
+  if (url.startsWith(CHECKOUT)) return { status: "checkout", ...(await inCheckout(tab.id, "read")) };
+  return { status: "payment" };
+}
+
 function runId(value) {
   if (!/^[a-f0-9]{32}$/.test(value)) throw new Error("This run ID is invalid.");
   return value;
@@ -233,28 +311,25 @@ async function handle(message) {
         startUrl = catalogUrl(active?.url);
         if (!startUrl) throw new Error("Switch to a Tunisianet product or catalog tab first.");
       }
+      // A new message starts its own turn: it never carries a case id.
       const turn = await api("/v1/turn", { body: {
         message: message.text,
-        case_id: message.id ? runId(message.id) : null,
         start_url: startUrl,
         prior_turn_id: message.turnId ? runId(message.turnId) : null,
       } });
-      if (turn.pending !== "cart") return turn;
-      const started = performance.now();
-      const cart = await capture(CART, "cart");
-      return api("/v1/turns/" + turn.turn_id + "/resume", {
-        body: { kind: "cart", html: cart.html ?? null, duration_ms: Math.round(performance.now() - started) },
-      });
+      return settleCart(turn);
     }
+    case "turn": return api("/v1/turns/" + runId(message.turnId));
+    case "stopTurn": return api("/v1/turns/" + runId(message.turnId) + "/cancel", { body: {} });
     case "get": return api("/v1/cases/" + runId(message.id));
     case "step": return step(runId(message.id));
     case "cancel":
       prefetched.delete(message.id);
       return api("/v1/cases/" + runId(message.id) + "/cancel", { body: {} });
     case "response":
-      if (message.turnId) return api("/v1/turns/" + runId(message.turnId) + "/resume", {
+      if (message.turnId) return settleCart(await api("/v1/turns/" + runId(message.turnId) + "/resume", {
         body: { kind: "case", case_id: runId(message.id) },
-      });
+      }));
       return api("/v1/cases/" + runId(message.id) + "/response");
     case "trace": {
       const section = { cart: "cart", turn: "turns" }[message.kind] || "cases";
@@ -262,6 +337,8 @@ async function handle(message) {
     }
     case "review": return processCart(false, message.prior ? runId(message.prior) : null);
     case "checkout": return processCart(true, runId(message.id), message.review);
+    case "checkoutFill": return fillCheckout(message.profile || {}, Boolean(message.consent));
+    case "checkoutPlace": return placeOrder(String(message.payment || ""), Boolean(message.consent));
     case "openCart": {
       await chrome.tabs.create({ url: CART, active: true });
       return true;

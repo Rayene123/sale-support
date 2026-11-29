@@ -23,8 +23,14 @@ from .money import (
     original_spans,
 )
 from .contracts import CompatibilityTarget, Contract, Requirements
-from .language import Intent, LocalLanguage, fallback_intent, normalize_budget_words
-from .relevance import identity_verdict, offer_identity, product_type
+from .language import (
+    Intent,
+    LocalLanguage,
+    fallback_intent,
+    grounded_reply,
+    normalize_budget_words,
+)
+from .relevance import offer_identity, product_type
 from .verifier import verified_case_view
 from .shopping_answer import (
     case_facts,
@@ -171,9 +177,14 @@ class Conversation:
             and not new_task(request.message)
         ):
             question = PendingQuestion.model_validate(prior["question"])
-            return self.resolve_question(
-                state, request, prior, question, search_cases, started
-            )
+            # A reply that is not an answer to the question is a new request.
+            # It goes to the model like any other turn instead of looping.
+            if question.resolve(request.message) is not None or question.answer_like(
+                request.message
+            ):
+                return self.resolve_question(
+                    state, request, prior, question, search_cases, started
+                )
         context = {
             "previous_request": previous.requirements.model_dump(mode="json")
             if previous
@@ -228,9 +239,18 @@ class Conversation:
                 and not request.start_url
                 and "https://" not in request.message
             ):
-                local_action = "inspect"
-                if not inferred or inferred.action not in {"inspect", "compare"}:
+                if not inferred:
+                    local_action = "inspect"
                     inferred = Intent(action="inspect", requested_field=field)
+                elif inferred.action in {"inspect", "compare"}:
+                    local_action = inferred.action
+            if inferred and local_action in {"cart", "complements", "checkout"}:
+                # The model decides the action. Keywords are an offline fallback.
+                local_action = (
+                    inferred.action
+                    if inferred.action in {"cart", "complements", "checkout"}
+                    else None
+                )
             tasks = (
                 multi_tasks(inferred, request.message)
                 if local_action not in {"cart", "complements", "checkout", "clarify"}
@@ -298,10 +318,10 @@ class Conversation:
                             and requested_type != translated_type
                         ):
                             updates["query"] = req.query
-                        if requested_type and (
-                            proposed_type != requested_type
-                            or identity_verdict(req.subject, inferred.subject or "")
-                            is not True
+                        if not inferred.subject or (
+                            requested_type
+                            and proposed_type
+                            and proposed_type != requested_type
                         ):
                             updates["subject"] = req.subject
                         if req.attributes:
@@ -339,9 +359,11 @@ class Conversation:
         fallback = {}
         if action == "clarify":
             return {
-                "intent": Intent(action="clarify").model_dump(mode="json"),
+                "intent": Intent(action="clarify", language=locale).model_dump(
+                    mode="json"
+                ),
                 "search_cases": search_cases,
-                "reply": "Open the product on Tunisianet and use its Add to cart button.",
+                "reply": say(locale, "add_to_cart"),
                 "events": event(
                     state, "interpreted", "Cart changes happen on Tunisianet", started
                 ),
@@ -1123,7 +1145,10 @@ class Conversation:
                 },
                 fallback,
             )
-            if styled.split() not in (fallback.split(), conversational.split()):
+            if styled.split() not in (
+                fallback.split(),
+                conversational.split(),
+            ) and not grounded_reply(styled, fallback, state.get("facts", {})):
                 styled, source = fallback, "fallback"
         else:
             styled, source = fallback, "plain"

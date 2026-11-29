@@ -15,8 +15,8 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from pydantic import TypeAdapter
 
-from .relevance import offer_identity
-from .attributes import attribute_verdict
+from .relevance import compact_variant, offer_identity, ranked_categories
+from .attributes import attribute_verdict, words
 from .contracts import (
     Attempt,
     CaseStatus,
@@ -52,6 +52,9 @@ class CaseState(TypedDict):
     match_ids: list[str]
     attempts: list[Document]
     next_pages: list[str]
+    category_pages: list[str]
+    category_links: dict[str, str]
+    price_filter: Document | None
     receipts: dict[str, str]
     prefetch_urls: list[str]
     collect_matches: bool
@@ -113,34 +116,77 @@ def _rank_matches(offers, by_offer, matches, requirements):
             if finding.verdict == "pass"
         }
 
-    def rank(listing_id):
+    titles = {offer.listing_id: offer.title for offer in offers}
+
+    def preference_rank(listing_id):
         facts = confirmed[listing_id]
-        price = facts.get("price_millimes")
-        unknown_price = price is None
         preference_hits = sum(
             attribute_verdict(str(facts[pref.field]), pref.operator, pref.value) is True
             for pref in requirements.preferences
             if pref.field in facts
         )
-        stock_order = facts.get("in_stock") is not True
+        return (facts.get("in_stock") is not True, -preference_hits)
+
+    def lower_price(listing_id):
+        price = confirmed[listing_id].get("price_millimes")
+        return (price is None, price or 0)
+
+    def rank(listing_id):
+        unknown_price, price = lower_price(listing_id)
         if requirements.ranking == "cheapest":
-            return (price, -preference_hits, stock_order, listing_id)
-        price_order = (
-            abs(price - requirements.max_price_millimes)
-            if price is not None
-            and requirements.ranking == "near_budget"
-            and requirements.max_price_millimes is not None
-            else price or 0
+            stock, preferences = preference_rank(listing_id)
+            return (price, preferences, stock, listing_id)
+        prefer_near_budget = (
+            requirements.max_price_millimes is not None
+            and requirements.category == "catalog"
         )
         return (
-            facts.get("in_stock") is not True,
-            -preference_hits,
+            *preference_rank(listing_id),
+            # A visibly compact variant ranks behind the standard product
+            # unless the shopper asked for a compact one.
+            compact_variant(requirements.subject or requirements.query, titles[listing_id]),
             unknown_price,
-            price_order,
+            -price if prefer_near_budget else price,
             listing_id,
         )
 
-    return sorted(matches, key=rank)
+    if requirements.category != "catalog":
+        return sorted(matches, key=rank)
+
+    # When two listings have the same normalized title, represent that
+    # product with the equivalent verified offer at the lower price.
+    distinct = {}
+    for offer in offers:
+        listing_id = offer.listing_id
+        if listing_id not in confirmed:
+            continue
+        title = words(offer.title)
+        previous = distinct.get(title)
+        if previous is None or (
+            *preference_rank(listing_id),
+            *lower_price(listing_id),
+            listing_id,
+        ) < (*preference_rank(previous), *lower_price(previous), previous):
+            distinct[title] = listing_id
+
+    ranked = sorted(distinct.values(), key=rank)
+    if (
+        requirements.ranking == "value"
+        and requirements.max_price_millimes is not None
+        and len(ranked) > 2
+    ):
+        primary = ranked[0]
+        cheaper = min(
+            ranked[1:],
+            key=lambda listing_id: (
+                *preference_rank(listing_id),
+                *lower_price(listing_id),
+            ),
+        )
+        if lower_price(cheaper) < lower_price(primary):
+            ranked.remove(cheaper)
+            ranked.insert(1, cheaper)
+    return ranked
 
 
 class _Stages:
@@ -210,6 +256,8 @@ class _Stages:
             findings=state["findings"],
             attempts=state["attempts"],
             next_pages=state["next_pages"],
+            category_pages=state.get("category_pages", []),
+            remaining_reads=state["page_limit"] - len(state["attempts"]),
         )
         intent = self.researcher.choose(context)
         if intent is None:
@@ -290,7 +338,9 @@ class _Stages:
             action_id=uuid4().hex,
         )
         prefetch_urls = []
-        if (
+        if context.requirements.directed:
+            prefetch_urls = [url for url in context.requirements.prefetch if url != intent.url]
+        elif (
             state.get("collect_matches")
             and intent.operation == "inspect"
             and not context.start_url
@@ -345,6 +395,11 @@ class _Stages:
         request = PageRequest.model_validate(state["pending"])
         observation = PageObservation.model_validate(reply["observation"])
         result = self.researcher.read(request, observation)
+        requirements = _requirements(state)
+        subject = requirements.subject or requirements.query
+        category_pages = (
+            ranked_categories(subject, result.category_links) if subject else ()
+        )
         offers = {
             offer["listing_id"]: Offer.model_validate(offer)
             for offer in state["offers"]
@@ -362,6 +417,7 @@ class _Stages:
                     "detail_observation_id": detail.detail_observation_id
                     if detail
                     else None,
+                    "image_url": offer.image_url or (previous.image_url if previous else None),
                 }
             )
         return changes | {
@@ -375,6 +431,15 @@ class _Stages:
             "next_pages": list(
                 dict.fromkeys([*state["next_pages"], *result.next_pages])
             ),
+            "category_pages": list(
+                dict.fromkeys([*category_pages, *state.get("category_pages", [])])
+            )[:8],
+            # The assistant reads the site's own navigation and price filter.
+            "category_links": dict(
+                list((state.get("category_links") or {}).items())[:80]
+                + list(result.category_links.items())[:80]
+            ),
+            "price_filter": result.price_filter or state.get("price_filter"),
             "receipts": state["receipts"] | {request.action_id: _digest(observation)},
             "needs_check": bool(offers),
             "events": _event(
@@ -563,6 +628,7 @@ class Coordinator:
             "match_ids": [],
             "attempts": [],
             "next_pages": [],
+            "category_pages": [],
             "receipts": {},
             "page_limit": page_limit,
             "collect_matches": collect_matches,
@@ -577,6 +643,22 @@ class Coordinator:
     def get(self, case_id: str) -> CaseView:
         with self._lock:
             return self._view(self._load(case_id))
+
+    def page_links(self, case_id: str) -> dict:
+        """What a case's reads saw besides products: navigation, filters, outcomes."""
+        with self._lock:
+            state = self._load(case_id)
+            outcomes = [
+                attempt.get("outcome")
+                for attempt in state["attempts"]
+                if attempt.get("outcome") != "superseded"
+            ]
+            return {
+                "category_links": dict(state.get("category_links") or {}),
+                "price_filter": state.get("price_filter"),
+                "next_pages": list(state.get("next_pages") or []),
+                "outcome": outcomes[-1] if outcomes else None,
+            }
 
     def trace(self, case_id: str) -> dict:
         from .trace import graph_trace

@@ -8,6 +8,15 @@ from .contracts import Offer
 # Aliases share a product identity in French/English. Unlisted types still use the
 # primary-title rules below, so the search is not limited to these departments.
 _ALIASES = (
+    (r"sacoches?|laptop bags?", "sacoche"),
+    (r"claviers?|keyboards?", "clavier"),
+    (r"souris|mouse|mice", "souris"),
+    (r"tablettes?|tablets?", "tablette"),
+    (r"casques?|headphones?|headsets?", "casque"),
+    (r"ecouteurs?|earphones?|earbuds?", "ecouteur"),
+    (r"friteuses?(?: sans huile)?|air fryers?", "friteuse"),
+    (r"bouilloires?|kettles?", "bouilloire"),
+    (r"ventilateurs?|fans?", "ventilateur"),
     (
         r"pc portables?|ordinateurs? portables?|laptops?|notebooks?|chromebooks?",
         "laptop",
@@ -19,10 +28,13 @@ _ALIASES = (
     (r"fontaines?(?: d eau| eau)?|water dispensers?", "dispenser"),
     (r"ecrans?(?: (?:pc|gamer|gaming))?|moniteurs?|monitors?", "monitor"),
     (r"televiseurs?|televisions?|tvs?", "tv"),
+    (r"smartphones?|iphones?", "telephone_mobile_smartphone"),
     (
-        r"telephones?(?: portables?| mobiles?)?|smartphones?|mobile phones?|cell phones?|iphones?",
-        "smartphone",
+        r"telephones? (?:portables?|mobiles?)|mobile phones?|cell phones?",
+        "telephone_mobile",
     ),
+    (r"telephones? fixes?|landlines?", "telephone_fixe"),
+    (r"telephones?|phones?", "telephone"),
     (r"machines? a laver|lave linges?|washing machines?|washers?", "washer"),
     (r"lave vaisselles?|dishwashers?", "dishwasher"),
     (r"machines? a cafe|cafetieres?|coffee makers?|coffee machines?", "coffeemaker"),
@@ -31,7 +43,7 @@ _ALIASES = (
     (r"climatiseurs?|air conditioners?", "airconditioner"),
     (r"velos?|bicycles?", "bicycle"),
 )
-_TYPES = {value for _, value in _ALIASES}
+_TYPES = {value.split("_", 1)[0] for _, value in _ALIASES}
 _ALIAS_PATTERN = re.compile(
     r"\b(?:"
     + "|".join(f"(?P<{label}>{pattern})" for pattern, label in _ALIASES)
@@ -52,19 +64,36 @@ _IGNORED = frozenset(
 )
 
 
-def _tokens(text: str) -> list[str]:
-    text = _ALIAS_PATTERN.sub(lambda match: match.lastgroup, words(text))
+def _label_tokens(normalized: str) -> list[str]:
     return [
         token[:-1] if len(token) >= 5 and token.endswith("s") else token
-        for token in text.split()
+        for token in normalized.split()
         if token not in _IGNORED
     ]
 
 
-def _phrase_in(phrase: list[str], text: list[str]) -> bool:
-    return any(
-        text[i : i + len(phrase)] == phrase for i in range(len(text) - len(phrase) + 1)
+def _tokens(text: str) -> list[str]:
+    normalized = _ALIAS_PATTERN.sub(
+        lambda match: match.lastgroup.replace("_", " "), words(text)
     )
+    return _label_tokens(normalized)
+
+
+def category_rank(query: str, label: str) -> tuple[int, int] | None:
+    # The navigation order says nothing about the scope of a category.
+    if identity_verdict(query, label) is not True:
+        return None
+    exact = _label_tokens(words(query)) == _label_tokens(words(label))
+    return (not exact, len(_tokens(label)))
+
+
+def ranked_categories(subject: str, links: dict[str, str]) -> tuple[str, ...]:
+    matches = [
+        (rank, url)
+        for url, label in links.items()
+        if (rank := category_rank(subject, label)) is not None
+    ]
+    return tuple(url for _, url in sorted(matches)[:8])
 
 
 def _type(tokens: list[str]) -> str | None:
@@ -92,12 +121,27 @@ def identity_verdict(
     ):
         return True
 
+    # A free gift does not change the identity of the product sold.
+    for separator in re.finditer(r"\s+\+\s+", title):
+        if re.search(
+            r"\b(?:offert(?:e|s|es)?|en cadeau|free gift|included free)\s*[.!]*$",
+            words(title[separator.end() :]),
+        ):
+            title = title[: separator.start()]
+            break
+
     bundle = r"\b(?:bundle|pack|lot|ensemble)\b"
     if (
         re.search(bundle, words(title)) or re.search(r"\s\+\s", title)
     ) and not re.search(bundle, words(query)):
         return None
-    primary_title = _RELATED.split(words(title), maxsplit=1)[0]
+    primary_title, *relation = _RELATED.split(words(title), maxsplit=1)
+    if (
+        relation
+        and set(wanted) <= set(_tokens(relation[0]))
+        and not set(wanted) & set(_tokens(primary_title))
+    ):
+        return False
     primary = _tokens(primary_title)
     wanted_type = product_type(query)
     compact = _compact(wanted_type, query)

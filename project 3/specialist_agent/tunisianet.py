@@ -103,7 +103,7 @@ def _text(tag: Tag) -> str:
 
 
 def _price(text: str) -> int | None:
-    amount = re.sub(r"\s*(?:TND|DT)$", "", text.strip(), flags=re.I)
+    amount = re.sub(r"\s*(?:TND|DT)(?:\s+TTC)?$", "", text.strip(), flags=re.I)
     if re.fullmatch(r"\d{1,3}(?:\s\d{3})+(?:[.,]\d{1,3})?", amount):
         amount = re.sub(r"\s", "", amount)
     if re.fullmatch(r"\d{1,3}(?:\.\d{3})+,\d{1,3}", amount):
@@ -181,6 +181,15 @@ def _spec_texts(region: Tag, owned) -> list[str]:
     return snippets
 
 
+_IMAGE = re.compile(r"^https://www\.tunisianet\.com\.tn/[A-Za-z0-9_\-/%.]+\.(?:jpe?g|png|webp)$", re.I)
+
+
+def _image(node: Tag | None) -> str | None:
+    """The photo address the capture kept for a product, if it is a store image."""
+    value = str(node.get("data-specialist-image") or "") if node is not None else ""
+    return value if _IMAGE.fullmatch(value) and ".." not in value else None
+
+
 def _offer(
     region: Tag,
     title: str,
@@ -190,6 +199,7 @@ def _offer(
     *,
     detail: bool,
     scoped: bool = False,
+    purchase_scope: Tag | None = None,
 ) -> Offer:
     evidence: dict[str, Evidence] = {}
     source = "detail" if detail else "listing"
@@ -197,6 +207,23 @@ def _offer(
     def owned(node: Tag, blocks: str) -> bool:
         if not detail:
             return True
+        if purchase_scope is not None:
+            primary_field = next(
+                (
+                    parent
+                    for parent in (node, *node.parents)
+                    if parent.parent is purchase_scope
+                ),
+                None,
+            )
+            if (
+                primary_field is not None
+                and primary_field.css.match(
+                    ".product-prices, #stock_availability, #product-availability, .product-actions"
+                )
+                and primary_field.css.match(blocks + ", .product-prices")
+            ):
+                return True
         # Both flat and structured layouts require an explicit primary field
         # block, a direct property, or the same identity on the owning region.
         if scoped and any(
@@ -286,7 +313,9 @@ def _offer(
             )
             else "listing"
         )
-        amount = _price(text) if re.search(r"(?:TND|DT)$", text, re.I) else None
+        amount = (
+            _price(text) if re.search(r"(?:TND|DT)(?:\s+TTC)?$", text, re.I) else None
+        )
         if amount is None and price.get("content") and not text:
             label = f"{price['content']} TND"
             add("price_millimes", _price(label), label, "purchase", basis=basis)
@@ -297,7 +326,7 @@ def _offer(
     ):
         if not owned(
             stock,
-            "#stock_availability, #product-availability, .product-add-to-cart, .product-actions, .product-information",
+            "#stock_availability, #product-availability, .product-add-to-cart, .product-actions, .product-information, .product-prices",
         ):
             continue
         text = _text(stock)
@@ -317,6 +346,13 @@ def _offer(
             add("in_stock", status == "in_stock", text, "availability")
 
     specs = list(dict.fromkeys(_spec_texts(region, owned)))[:160]
+    if not detail:
+        # The card's short description carries the specs shoppers compare.
+        for node in region.select(
+            ".listds, .product-description-short, [itemprop='description']", limit=1
+        ):
+            if summary := _text(node)[:380]:
+                add("spec_summary", summary, summary, "card")
     references = set()
     for snippet in specs:
         if fact := labeled_fact(snippet):
@@ -416,6 +452,26 @@ def _parse_detail(
     root = entity or heading.parent
     if root is None:
         return PageRead(outcome="unsupported_page")
+    purchase_scope = None
+    title_block = heading.parent
+    if title_block.css.match(".pro-det"):
+        panels = title_block.select(":scope > .act")
+        if len(panels) == 1:
+            purchase_scope = panels[0]
+
+    # A structured Offer can be nested inside the heading's own purchase
+    # panel. Keep it only if the primary price block identifies one Offer.
+    primary_prices = (purchase_scope or root).select(":scope > .product-prices")
+    primary_offers = []
+    if len(primary_prices) == 1:
+        price_block = primary_prices[0]
+        if price_block.css.match("[itemtype$='/Offer']"):
+            primary_offers.append(price_block)
+        primary_offers.extend(
+            price_block.select(":scope > [itemprop='offers'][itemtype$='/Offer']")
+        )
+    primary_offer = primary_offers[0] if len(primary_offers) == 1 else None
+
     # Preserve living references to the heading and review siblings only in the
     # selected product. Generic wrappers may contain their own product headings.
     protected = {id(node) for node in (heading, *lineage)}
@@ -431,11 +487,7 @@ def _parse_detail(
                 "data-id-product-attribute"
             ) == root.get("data-id-product-attribute"):
                 continue
-        if (
-            node.css.match("[itemtype$='/Offer']")
-            and node.css.match(".product-prices")
-            and node.parent is root
-        ):
+        if node is primary_offer and not node.has_attr("data-id-product"):
             continue
         node.decompose()
     for node in root.select("h1, h2, h3"):
@@ -464,14 +516,33 @@ def _parse_detail(
                 observation,
                 detail=True,
                 scoped=entity is not None,
-            ),
+                purchase_scope=purchase_scope,
+            ).model_copy(update={"image_url": _image(soup.select_one("[data-specialist-image]"))}),
         ),
     )
+
+
+def _category_links(soup: BeautifulSoup, target: str) -> dict[str, str]:
+    if urlsplit(target).path != SEARCH:
+        return {}
+    links = {}
+    for link in soup.select("nav[data-specialist-categories] a[href]", limit=300):
+        label = _text(link)
+        url = page_target(str(link["href"]), base=target)
+        if (
+            label
+            and len(label) <= 120
+            and url
+            and re.fullmatch(r"/[1-9]\d*-[\w%.-]+", urlsplit(url).path)
+        ):
+            links[url.split("?", 1)[0]] = label
+    return links
 
 
 def _parse_listing(
     soup: BeautifulSoup, target: str, observation: PageObservation
 ) -> PageRead:
+    category_links = _category_links(soup, target)
     region = soup.select_one("#js-product-list, .products.product-list, .products.row")
     cards = (
         region.select("article[data-id-product], .product-miniature[data-id-product]")
@@ -482,7 +553,7 @@ def _parse_listing(
         if urlsplit(target).path == SEARCH and soup.select_one(
             "#products .page-not-found .search-widget"
         ):
-            return PageRead(outcome="empty")
+            return PageRead(outcome="empty", category_links=category_links)
         content = soup.select_one("#products") or region
         if soup.select_one(
             "#product-search-no-matches, #js-product-list .no-products"
@@ -494,8 +565,8 @@ def _parse_listing(
                 re.I,
             )
         ):
-            return PageRead(outcome="empty")
-        return PageRead(outcome="unsupported_page")
+            return PageRead(outcome="empty", category_links=category_links)
+        return PageRead(outcome="unsupported_page", category_links=category_links)
     offers = {}
     usable_markup = False
     for card in cards:
@@ -512,6 +583,7 @@ def _parse_listing(
         ):
             continue
         candidate = _offer(card, title, url, product_id, observation, detail=False)
+        candidate = candidate.model_copy(update={"image_url": _image(card)})
         previous = offers.get(product_id)
         if previous:
             evidence = {
@@ -522,7 +594,16 @@ def _parse_listing(
             )
         offers[product_id] = candidate
     if not usable_markup:
-        return PageRead(outcome="unsupported_page")
+        return PageRead(outcome="unsupported_page", category_links=category_links)
+    price_filter = None
+    slider = soup.select_one("nav[data-specialist-price]")
+    if slider is not None:
+        values = {
+            key: " ".join(str(slider.get(f"data-{key}", "")).split())[:40]
+            for key in ("label", "unit", "min", "max")
+        }
+        if values["label"] and values["unit"] and "/" not in values["label"] + values["unit"]:
+            price_filter = values
     parts = urlsplit(target)
     scope = dict(parse_qsl(parts.query))
     scope.pop("page", None)
@@ -546,6 +627,8 @@ def _parse_listing(
         outcome="parsed" if offers else "unsupported_page",
         offers=tuple(offers.values()),
         next_pages=tuple(dict.fromkeys(next_pages)),
+        category_links=category_links,
+        price_filter=price_filter,
     )
 
 

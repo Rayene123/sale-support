@@ -205,7 +205,11 @@ def shopping_summary(facts, locale="en"):
     if facts["ranking"] == "cheapest" and price:
         rows.append(say(locale, "least"))
     elif (
-        facts["ranking"] == "near_budget"
+        (
+            facts["ranking"] == "near_budget"
+            or facts["ranking"] == "value"
+            and not facts.get("preferences_met")
+        )
         and price
         and facts["budget_millimes"] is not None
     ):

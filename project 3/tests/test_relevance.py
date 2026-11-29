@@ -129,7 +129,7 @@ def verify(bridge, case, products, reads):
     return case
 
 
-def test_laptop_search_uses_next_page_instead_of_recommending_accessories():
+def test_laptop_search_uses_category_instead_of_recommending_accessories():
     caddy = (
         "97436",
         f"{BASE_URL}/composant-informatique/97436-caddy.html",
@@ -146,12 +146,14 @@ def test_laptop_search_uses_next_page_instead_of_recommending_accessories():
         turn = start(bridge, "Find me a laptop under 2000 DT")
         case = bridge.coordinator.get(turn["case"]["case_id"])
         next_url = case.pending.url + "&page=2"
+        menu = '<nav data-specialist-categories><a href="/991-portables">Ordinateurs portables</a></nav>'
         case = observe(
-            bridge.coordinator, case.pending, listing(caddy, cable, next_url=next_url)
+            bridge.coordinator,
+            case.pending,
+            listing(caddy, cable, next_url=next_url) + menu,
         )
-        assert case.pending.operation == "browse" and case.pending.url.endswith(
-            "page=2"
-        )
+        assert case.pending.reason == "browse_retailer_category"
+        assert case.pending.url == f"{BASE_URL}/991-portables?order=product.price.asc"
         case = observe(bridge.coordinator, case.pending, listing(laptop, premium))
         reads = []
         case = verify(
@@ -163,6 +165,9 @@ def test_laptop_search_uses_next_page_instead_of_recommending_accessories():
             },
             reads,
         )
+        if case.pending:
+            assert case.pending.url == next_url
+            case = observe(bridge.coordinator, case.pending, listing(caddy, cable))
         assert case.match_ids == (laptop[0],)
         assert set(reads) == {laptop[1], premium[1]}
         assert "PC Portable Lenovo" in resume(bridge, turn, "case")["reply"]
@@ -201,7 +206,7 @@ def test_fridge_search_keeps_both_sizes_and_excludes_dispenser():
             reads,
         )
         assert set(reads) == {full[1], compact[1]}
-        assert case.match_ids == (compact[0], full[0])
+        assert case.match_ids == (full[0], compact[0])
         assert full[2] in resume(bridge, turn, "case")["reply"]
 
 
@@ -251,3 +256,246 @@ def test_search_with_only_related_items_clearly_reports_no_match():
         case = observe(bridge.coordinator, case.pending, listing(accessory))
         assert not case.match_ids and not case.pending
         assert "aucune ne vend le produit" in resume(bridge, turn, "case")["reply"]
+
+
+def test_free_gift_does_not_hide_phone_or_become_the_product():
+    title = "Smartphone Infinix HOT 70 / Silver + Ecouteurs Bluetooth Infinix Offerts"
+    assert product_matches("smartphone", title)
+    assert not product_matches("ecouteurs", title)
+    assert not product_matches("smartphone", "Smartphone + Montre connectée")
+    assert not product_matches(
+        "smartphone", "Mini Trépied Multifonction Pour Smartphone"
+    )
+
+
+def _live_offer_detail(product, price):
+    _, url, title = product
+    return f"""
+    <link rel="canonical" href="{escape(url)}">
+    <main><section id="main" itemtype="https://schema.org/Product">
+      <div class="pro-img-page"><div class="pro-det">
+        <h1 class="product-head1">{escape(title)}</h1>
+        <div class="act">
+          <div id="stock_availability">Disponibilté : <span>En stock</span></div>
+          <div class="product-prices">
+            <div class="product-price" itemprop="offers" itemtype="https://schema.org/Offer">
+              <link href="https://schema.org/InStock" itemprop="availability">
+              <meta content="TND" itemprop="priceCurrency">
+              <div class="current-price"><span itemprop="price">{price}</span> TTC</div>
+            </div>
+          </div>
+          <aside class="other-offer">
+            <div id="stock_availability">Sur commande</div>
+            <div class="product-prices">
+              <span itemprop="price">1,000 DT</span>
+            </div>
+          </aside>
+        </div>
+      </div></div>
+    </section></main>"""
+
+
+@pytest.mark.parametrize(
+    "message, query, title, route, price, budget",
+    [
+        (
+            "find me a smartphone under 1000dt",
+            "smartphone",
+            "Smartphone Infinix HOT 70 4G / Silver + Ecouteurs Bluetooth Infinix Offerts",
+            "596-smartphone-tunisie",
+            "989,000 DT",
+            989_000,
+        ),
+        (
+            "fidn me a refrigerator under 10000dt",
+            "réfrigérateur",
+            "Réfrigérateur Montblanc",
+            "525-refrigerateur-tunisie",
+            "1 829,000 DT",
+            1_829_000,
+        ),
+        (
+            "find a tondeuse under 500 dt",
+            "tondeuse",
+            "Tondeuse Atlas",
+            "998-tondeuses",
+            "350,000 DT",
+            350_000,
+        ),
+    ],
+)
+def test_category_discovery_verifies_live_shaped_purchase_panel(
+    message, query, title, route, price, budget
+):
+    accessory = (
+        "973",
+        f"{BASE_URL}/accessoires/973-housse.html",
+        f"Housse pour {query}",
+    )
+    product = ("974", f"{BASE_URL}/catalogue/974-produit.html", title)
+    with open_bridge(":memory:") as bridge:
+        turn = start(bridge, message)
+        assert turn["case"]["requirements"]["query"] == query
+        case = bridge.coordinator.get(turn["case"]["case_id"])
+        catalog_link = (
+            f'<nav data-specialist-categories=""><a href="/{route}">{query}</a></nav>'
+        )
+        case = observe(
+            bridge.coordinator, case.pending, listing(accessory) + catalog_link
+        )
+        assert case.pending.reason == "browse_retailer_category"
+        assert case.pending.url == f"{BASE_URL}/{route}?order=product.price.asc"
+        case = observe(bridge.coordinator, case.pending, listing(product))
+        case = observe(
+            bridge.coordinator, case.pending, _live_offer_detail(product, price)
+        )
+        assert case.match_ids == (product[0],)
+        answer = resume(bridge, turn, "case")
+        (card,) = answer["answer"]["cards"]
+        assert card["title"] == title
+        facts = {fact["field"]: fact["value"] for fact in card["facts"]}
+        assert facts["price_millimes"] == budget
+        assert facts["availability"] == "in_stock"
+
+
+def test_catalog_follows_observed_pagination_when_category_navigation_is_absent():
+    with open_bridge(":memory:") as bridge:
+        turn = start(bridge, "Find a smartphone under 1000 DT")
+        case = bridge.coordinator.get(turn["case"]["case_id"])
+        next_url = case.pending.url + "&page=2"
+        accessory = (
+            "973",
+            f"{BASE_URL}/accessoires/973-housse.html",
+            "Housse pour smartphone",
+        )
+        case = observe(
+            bridge.coordinator, case.pending, listing(accessory, next_url=next_url)
+        )
+        assert case.pending.url == next_url
+        assert case.pending.reason == "explore_next_catalog_page"
+
+
+@pytest.mark.parametrize(
+    "query, title, expected",
+    [
+        ("smartphone", "Téléphone Portable à touches", False),
+        ("smartphone", "Téléphone fixe avec répondeur", False),
+        ("téléphone mobile", "Smartphone avec Bluetooth", True),
+        ("téléphone portable", "Téléphone fixe avec répondeur", False),
+        ("téléphone", "Smartphone avec Bluetooth", True),
+    ],
+)
+def test_broad_type_is_not_evidence_of_its_specific_subtype(query, title, expected):
+    assert product_matches(query, title) is expected
+
+
+def _priced_results(rows, next_url=None):
+    cards = "".join(
+        f'<article data-id-product="{item[0]}">'
+        f'<h2 class="product-title"><a href="{item[1]}">{escape(item[2])}</a></h2>'
+        f'<div class="product-price-and-shipping"><span class="price">{price}</span></div></article>'
+        for item, price in rows
+    )
+    next_link = (
+        f'<a class="next" href="{escape(next_url)}">Next</a>' if next_url else ""
+    )
+    return f'<main><div id="js-product-list">{cards}</div>{next_link}</main>'
+
+
+@pytest.mark.parametrize("product_type", ["tondeuse", "microphone"])
+def test_budget_ceiling_checks_later_prices_and_keeps_a_cheaper_alternative(
+    product_type,
+):
+    def product(code, model, price):
+        return (
+            code,
+            f"{BASE_URL}/jardin/{code}-{model.lower()}.html",
+            f"{product_type} {model}",
+        ), price
+
+    cheap = product("971", "Basic", "159,000 DT")
+    middle = product("972", "Standard", "590,000 DT")
+    near = product("973", "Pro", "980,000 DT")
+    over = product("974", "Ultra", "1 020,000 DT")
+    with open_bridge(":memory:") as bridge:
+        turn = start(bridge, f"Find a {product_type} under 1000 DT")
+        case = bridge.coordinator.get(turn["case"]["case_id"])
+        menu = f'<nav data-specialist-categories><a href="/998-catalogue">{product_type}</a></nav>'
+        case = observe(
+            bridge.coordinator, case.pending, _priced_results([cheap]) + menu
+        )
+        scoped = f"{BASE_URL}/998-catalogue?order=product.price.asc"
+        assert case.pending.url == scoped
+        page2 = scoped + "&page=2"
+        case = observe(
+            bridge.coordinator, case.pending, _priced_results([cheap], page2)
+        )
+        assert case.pending.url == page2
+        assert case.pending.reason == "scout_budget_price_range"
+        page3 = scoped + "&page=3"
+        case = observe(
+            bridge.coordinator, case.pending, _priced_results([middle], page3)
+        )
+        assert case.pending.url == page3
+        case = observe(bridge.coordinator, case.pending, _priced_results([near, over]))
+        assert case.pending.url == near[0][1]
+
+        reads = []
+        case = verify(
+            bridge,
+            case,
+            {item[1]: (item[2], price) for item, price in (cheap, middle, near, over)},
+            reads,
+        )
+        assert case.match_ids[:2] == (near[0][0], cheap[0][0])
+        assert over[0][0] not in case.match_ids
+        assert reads[:2] == [near[0][1], cheap[0][1]]
+        reply = resume(bridge, turn, "case")
+        assert "980.000 DT" in reply["reply"]
+        assert [card["title"] for card in reply["answer"]["cards"]][:2] == [
+            near[0][2],
+            cheap[0][2],
+        ]
+
+
+def test_explicit_cheapest_skips_price_range_scouting_and_uses_cheapest_distinct_offer():
+    with open_bridge(":memory:") as bridge:
+        turn = start(bridge, "Find the cheapest microphone under 1000 DT")
+        case = bridge.coordinator.get(turn["case"]["case_id"])
+        first = ("980", f"{BASE_URL}/audio/980-base.html", "Microphone Studio Bleu")
+        duplicate = (
+            "981",
+            f"{BASE_URL}/audio/981-duplicate.html",
+            "Microphone Studio Bleu",
+        )
+        better = ("982", f"{BASE_URL}/audio/982-pro.html", "Microphone Studio Pro")
+        page2 = case.pending.url + "&page=2"
+        case = observe(
+            bridge.coordinator,
+            case.pending,
+            _priced_results(
+                [
+                    (first, "150 DT"),
+                    (duplicate, "160 DT"),
+                    (better, "820 DT"),
+                ],
+                page2,
+            ),
+        )
+        assert case.pending.url == first[1]
+        case = verify(
+            bridge,
+            case,
+            {
+                first[1]: (first[2], "150 DT"),
+                duplicate[1]: (duplicate[2], "160 DT"),
+                better[1]: (better[2], "820 DT"),
+            },
+            [],
+        )
+        assert case.pending.url == page2
+        case = observe(
+            bridge.coordinator, case.pending, _priced_results([(duplicate, "160 DT")])
+        )
+        assert case.match_ids == (first[0], better[0])
+        assert len(resume(bridge, turn, "case")["answer"]["cards"]) == 2

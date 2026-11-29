@@ -6,7 +6,7 @@ from html import escape
 import pytest
 
 from specialist_agent.chat import parse_turn
-from specialist_agent.contracts import PageObservation
+from specialist_agent.contracts import PageObservation, Requirements
 from specialist_agent.coordinator import open_coordinator
 from specialist_agent.researcher import TunisianetResearcher
 from specialist_agent.tunisianet import BASE_URL, page_target, parse_page
@@ -180,3 +180,42 @@ def test_category_and_brand_routes_and_scoped_pagination():
         )
     )
     assert result.next_pages == (f"{page}&page=2",)
+
+
+def test_category_discovery_uses_shopping_subject_even_with_broad_retrieval_query():
+    menu = """<nav data-specialist-categories>
+      <a href="/9100-phones">Téléphone Portable</a>
+      <a href="/9102-catalogue">Smartphones</a>
+    </nav>"""
+    with open_coordinator(
+        ":memory:", TunisianetResearcher(), CatalogVerifier()
+    ) as coordinator:
+        case = coordinator.start(
+            Requirements(
+                query="téléphone portable",
+                subject="smartphone",
+                max_price_millimes=1_000_000,
+            )
+        )
+        case = observe(
+            coordinator,
+            case.pending,
+            '<div id="product-search-no-matches"></div>' + menu,
+        )
+        assert case.pending.url == f"{BASE_URL}/9102-catalogue?order=product.price.asc"
+
+
+def test_catalog_can_try_another_discovered_category_after_empty_results():
+    menu = """<nav data-specialist-categories>
+      <a href="/9200-jardin">Tondeuses électriques</a>
+      <a href="/9201-gazon">Tondeuses</a>
+    </nav>"""
+    empty = '<div id="product-search-no-matches"></div>'
+    with open_coordinator(
+        ":memory:", TunisianetResearcher(), CatalogVerifier()
+    ) as coordinator:
+        case = coordinator.start(Requirements(query="tondeuse"))
+        case = observe(coordinator, case.pending, empty + menu)
+        assert case.pending.url == f"{BASE_URL}/9201-gazon"
+        case = observe(coordinator, case.pending, empty)
+        assert case.pending.url == f"{BASE_URL}/9200-jardin"

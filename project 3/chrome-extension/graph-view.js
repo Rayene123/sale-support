@@ -4,6 +4,27 @@ const labels = {
   __start__: "Start", __end__: "Finish", step: "Route", clarify: "Clarify",
   research: "Research", verify: "Verify", wait: "Pause", consume: "Apply reply",
   review: "Review cart", wait_for_checkout: "Wait for click", recheck: "Recheck",
+  think: "Model step", act: "Run tool", finish: "Send reply",
+};
+
+// The assistant's loop: the model thinks, a tool runs, a page read pauses
+// for the browser (collect), and the loop returns to the model until it answers.
+const assistantLayout = {
+  __start__: [70, 30], think: [70, 100], act: [230, 100], collect: [230, 180],
+  finish: [70, 180], __end__: [70, 250],
+};
+const assistantPaths = {
+  "__start__:think": "M70 46 V83",
+  "think:act": "M114 100 H185",
+  "think:finish": "M70 116 V163",
+  "think:think": "M26 100 H8 V70 H50 V83",
+  "act:think": "M185 108 H114",
+  "act:act": "M274 100 H300 V70 H250 V83",
+  "act:collect": "M230 116 V163",
+  "collect:think": "M186 172 L104 116",
+  "collect:act": "M250 163 V116",
+  "collect:collect": "M274 180 H300 V210 H250 V197",
+  "finish:__end__": "M70 196 V233",
 };
 
 const researchLayout = {
@@ -54,12 +75,15 @@ function svgNode(name, attributes = {}) {
 }
 
 export function buildGraph(topology, kind) {
-  const layout = kind === "turn" ? turnLayout : kind === "cart" ? cartLayout : researchLayout;
-  const paths = kind === "turn" ? turnPaths : kind === "cart" ? cartPaths : researchPaths;
+  // A turn answered by the local model has its own loop; an older rule turn
+  // keeps the interpret / route / reply layout.
+  const assistant = kind === "turn" && topology.nodes.includes("think");
+  const layout = assistant ? assistantLayout : kind === "turn" ? turnLayout : kind === "cart" ? cartLayout : researchLayout;
+  const paths = assistant ? assistantPaths : kind === "turn" ? turnPaths : kind === "cart" ? cartPaths : researchPaths;
   const nodes = new Map();
   const links = new Map();
   const unknown = topology.nodes.filter(node => !layout[node]);
-  const baseHeight = kind === "turn" ? 303 : kind === "cart" ? 145 : 267;
+  const baseHeight = assistant ? 275 : kind === "turn" ? 303 : kind === "cart" ? 145 : 267;
   const positions = { ...layout };
   unknown.forEach((node, index) => { positions[node] = [55 + index % 3 * 120, baseHeight + 24 + Math.floor(index / 3) * 40]; });
   const svg = svgNode("svg", {

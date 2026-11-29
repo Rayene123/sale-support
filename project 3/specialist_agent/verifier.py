@@ -25,6 +25,36 @@ _INTERFACES = frozenset(get_args(Interface))
 _FORM_FACTORS = frozenset(get_args(FormFactor))
 
 
+_identity_judge = None
+_judgments: dict[tuple[str, str], bool | None] = {}
+
+
+def set_identity_judge(judge) -> None:
+    """Install a model that settles titles the rules leave unresolved.
+
+    The judge sees only the shopper's product and the listing's own title and
+    specs. It may confirm or reject an unresolved identity. It never overrides a
+    rule verdict, and price, stock and specs are still checked by rules.
+    """
+    global _identity_judge
+    _identity_judge = judge
+    _judgments.clear()
+
+
+def _judge(subject: str, title: str, specs: dict) -> bool | None:
+    if _identity_judge is None or not subject:
+        return None
+    key = (subject.casefold(), title.casefold())
+    if key not in _judgments:
+        try:
+            _judgments[key] = _identity_judge(subject, title, specs)
+        except Exception:
+            return None
+        if len(_judgments) > 2000:
+            _judgments.pop(next(iter(_judgments)))
+    return _judgments[key]
+
+
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -318,6 +348,25 @@ class CatalogVerifier:
                 if item.field == "spec_product_type" and isinstance(item.value, str)
             ),
         )
+        if passes is None and field == "product_title" and cited:
+            judged = _judge(
+                requirements.subject or requirements.query or "",
+                str(current[0].value).split("\n")[0],
+                {
+                    item.field.removeprefix("spec_"): item.value
+                    for item in snapshot
+                    if item.field.startswith("spec_") and isinstance(item.value, str)
+                },
+            )
+            if judged is not None:
+                return Finding(
+                    **bound,
+                    verdict="pass" if judged else "fail",
+                    reason="model_identity_judgment"
+                    if judged
+                    else "model_identity_mismatch",
+                    evidence_ids=cited,
+                )
         if passes is None:
             return Finding(
                 **bound,

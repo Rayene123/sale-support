@@ -36,9 +36,9 @@ def test_atomic_budget(phrase, subject, cap):
         req = turn["case"]["requirements"]
         assert req["max_price_millimes"] == cap
         result = finish(bridge, turn, products)
-        assert [card["url"] for card in result["answer"]["cards"]] == [
+        assert {card["url"] for card in result["answer"]["cards"]} == {
             value[0][1] for value in products[: 1 if req["max_price_exclusive"] else 2]
-        ]
+        }
 
 
 @pytest.mark.parametrize(

@@ -65,7 +65,31 @@ _TRANSLATIONS = {
     "طابعة": "imprimante",
     "ثلاجة": "réfrigérateur",
     "monitors?": "écran",
+    "laptop (?:bags?|backpacks?|sleeves?)": "sacoche pc portable",
+    "laptop chargers?": "chargeur pc portable",
     "laptops?|ordinateurs? portables?|notebooks?": "pc portable",
+    "gaming mouse|mouses?|mice": "souris",
+    "tablets?": "tablette",
+    "headsets?|earphones?|earbuds?": "écouteurs",
+    "speakers?": "haut parleur",
+    "air fryers?": "friteuse sans huile",
+    "televisions?|tvs?": "téléviseur",
+    "smart ?watch(?:es)?|watch(?:es)?": "montre connectée",
+    "routers?": "routeur",
+    "hard drives?|hard disks?": "disque dur",
+    "usb (?:keys?|sticks?|drives?)|flash drives?": "clé usb",
+    "power banks?": "power bank",
+    "chargers?": "chargeur",
+    "webcams?": "webcam",
+    "microwaves?": "micro-ondes",
+    "irons?": "fer à repasser",
+    "hair dryers?": "sèche cheveux",
+    "fans?": "ventilateur",
+    "heaters?": "chauffage",
+    "kettles?": "bouilloire",
+    "blenders?": "blender",
+    "cameras?": "caméra",
+    "desktops?|desktop pcs?": "pc de bureau",
     "phones?|smartphones?": "smartphone",
     "refrigerators?|fridges?": "réfrigérateur",
     "coffee machines?|coffee makers?": "machine à café",
@@ -95,13 +119,36 @@ def split_budget(message: str) -> tuple[str, int | None]:
     return product, limits.get("max_price_millimes")
 
 
+def _repair_search_prefix(text: str) -> str:
+    if _PREFIX.match(text):
+        return text
+    # Only repair a transposed first verb in an otherwise recognizable request.
+    match = re.match(
+        r"([a-z]{4,12})(?=\s+(?:me|for|a|an|the|un|une|des)\s)", text, re.I
+    )
+    if not match:
+        return text
+    verb = match[1]
+    for index in range(len(verb) - 1):
+        corrected = (
+            verb[:index]
+            + verb[index + 1]
+            + verb[index]
+            + verb[index + 2 :]
+            + text[match.end() :]
+        )
+        if _PREFIX.match(corrected):
+            return corrected
+    return text
+
+
 def catalog_query(text: str) -> str:
-    text = _PREFIX.sub("", text.strip(), count=1)
+    text = _PREFIX.sub("", _repair_search_prefix(text.strip()), count=1)
     text = re.sub(
         r"\b(?:on|sur|from|chez)\s+tunisianet\b|\bplease\b", " ", text, flags=re.I
     )
     text = re.sub(
-        r"(?:\s+|^)(?:with|avec|and|et|for|pour|de)\s*[.,;]*$",
+        r"(?:\s+|^)(?:with|avec|and|et|for|pour|de|à|a|at|sous|max)\s*[.,;]*$",
         "",
         text.strip(),
         flags=re.I,
@@ -149,7 +196,7 @@ def parse_turn(
     message: str, previous: CaseView | None, start_url: str | None = None
 ) -> dict:
     """Return a reply, cart action, or search with explicit user constraints."""
-    message = message.strip()
+    message = _repair_search_prefix(message.strip())
     if _CART.fullmatch(message) or re.fullmatch(
         r"(?:go to |open |continue to )?checkout[?.!]*", message, re.I
     ):

@@ -73,14 +73,20 @@ def main():
 
     output = sys.stdout.buffer
     with redirect_stdout(sys.stderr):
-        from specialist_agent.language import DEFAULT_MODEL, LocalLanguage
+        from specialist_agent.agent_model import DEFAULT_AGENT_MODEL, make_agent
+        from specialist_agent.language import LocalLanguage
         from specialist_agent.local_api import BODY_LIMIT, open_bridge
 
         data = PROJECT / ".specialist"
         data.mkdir(exist_ok=True)
+        model = args.response_model or DEFAULT_AGENT_MODEL
+        agent = make_agent(model)
+        # Load the model while the panel connects, so the first message is warm.
+        agent.warm_up()
         with open_bridge(
             str(data / "extension.sqlite3"),
-            language=LocalLanguage(args.response_model or DEFAULT_MODEL),
+            language=LocalLanguage(model),
+            agent=agent,
         ) as bridge:
             serve(bridge, sys.stdin.buffer, output, BODY_LIMIT)
 

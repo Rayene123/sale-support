@@ -68,8 +68,32 @@ class PendingQuestion(Contract):
                 for option in self.options
                 if text in {words(option.name), words(option.reference or "")}
             ]
+            if not named:
+                # "the Beta one" names a word that only one option has.
+                wanted = set(text.split()) - _FILLER
+                named = [
+                    option
+                    for option in self.options
+                    if wanted and wanted <= set(words(option.name).split())
+                ]
             return named[0] if len(named) == 1 else None
         return self.options[index - 1] if 0 < index <= len(self.options) else None
+
+
+    def answer_like(self, message: str) -> bool:
+        """A short reference that failed to resolve keeps the question open."""
+        text = words(message)
+        if self.action == "cart_model":
+            return len(text.split()) <= 3 and any(c.isdigit() for c in text)
+        return len(text.split()) <= 3 and bool(
+            re.search(r"\d|\b(?:number|item|option|numero)\b", text)
+            or product_ordinals(message)
+        )
+
+
+_FILLER = frozenset(
+    "the one le la celui celle that this ce cet cette un une a an".split()
+)
 
 
 def new_task(message: str) -> bool:

@@ -103,7 +103,77 @@ Keep independent budgets, alternatives, both comparison bounds, use_case and sof
 For an inspection use requested_field (in_stock, availability, price_millimes or spec_<key>).
 For a follow-up about one of multiple items, use target_item. Never invent a budget or spec."""
 
-_STYLE = "Choose a natural opening and whether to use paragraphs for these evidence-backed answers. Return only the style JSON."
+_WRITE = """You are The Specialist, a shopping assistant for the Tunisian retailer Tunisianet.
+Write the reply to the shopper in the requested language (en English, fr French, ar or tn Arabic).
+Use ONLY the verified facts given: the draft answer, products, prices, stock and specs.
+Keep every product name, price and number exactly as given. Never add a price, discount,
+warranty, delivery, stock status or spec that is not in the facts. Do not invent links.
+Explain the recommendation in one or two short, friendly sentences, then mention the
+alternatives or limits the draft mentions. Plain text, at most 900 characters."""
+
+_PLAN = """You are the research planner of a Tunisianet shopping agent. Pick the next catalog action
+that best helps answer the shopper's request with verified evidence, given what has been read so far.
+Options are numbered. Prefer opening a product page that can settle a requirement for a plausible
+candidate. Choose "search" only when results look irrelevant, and then give a short French
+Tunisianet search query in new_query (product words or exact model, no budget). Choose "stop" when
+enough verified matches exist or nothing useful remains. Give a one-sentence rationale."""
+
+_JUDGE = """Decide whether a Tunisianet listing sells the product the shopper asked for (the thing
+itself, not an accessory, part or bundle for it). Answer yes, no or unsure from the title and
+specs only. Use unsure if the listing could be either."""
+
+
+class PlanChoice(Contract):
+    choice: int = Field(ge=0, le=20, strict=True)
+    new_query: str | None = Field(default=None, max_length=80)
+    rationale: str = Field(default="", max_length=240)
+
+
+class IdentityJudgment(Contract):
+    verdict: Literal["yes", "no", "unsure"]
+
+
+_CLAIMS = re.compile(
+    r"\b(?:in stock|en stock|out of stock|rupture|disponible|available|unavailable|"
+    r"indisponible|warranty|garantie|free|gratuit|offert|livraison|delivery|shipping|"
+    r"discount|remise|promo|promotion|sur commande|on order)\b",
+    re.I,
+)
+
+
+def _numbers(text: str) -> set[str]:
+    found = set()
+    for match in re.finditer(r"\d[\d\s.,\u00a0\u202f]*", text):
+        raw = re.sub(r"[\s\u00a0\u202f]", "", match[0]).rstrip(".,")
+        found.add(raw.replace(",", "").replace(".", "").lstrip("0") or "0")
+        # 1,450.000 and 1 450,000 are the same amount; so are 1450 and 1450.000.
+        integer = re.split(r"[.,](?=\d{1,3}$)", raw)[0]
+        found.add(integer.replace(",", "").replace(".", "").lstrip("0") or "0")
+    return found
+
+
+def grounded_reply(text: str, fallback: str, facts: dict) -> bool:
+    """A written reply may only restate numbers and claims present in the facts."""
+    if not text or len(text) > 1400 or "http" in text.lower():
+        return False
+    source = fallback + " " + json.dumps(facts, ensure_ascii=False, default=str)
+    if not _numbers(text) <= _numbers(source):
+        return False
+    claims = {words(m[0]) for m in _CLAIMS.finditer(text)}
+    if not claims <= {words(m[0]) for m in _CLAIMS.finditer(source)}:
+        return False
+    products = facts.get("products") or []
+    if products and products[0].get("name") and products[0]["name"] in fallback:
+        # The recommendation must stay the verified first choice.
+        if words(products[0]["name"]) not in words(text):
+            return False
+        for other in products[1:]:
+            name = other.get("name")
+            if name and words(name) in words(text) and words(text).index(
+                words(name)
+            ) < words(text).index(words(products[0]["name"])):
+                return False
+    return True
 
 
 class LocalLanguage:
@@ -179,30 +249,59 @@ class LocalLanguage:
     def write(self, language: str, facts: dict, fallback: str) -> tuple[str, str]:
         if monotonic() < self._retry_after:
             return fallback, "fallback"
+        payload = {
+            "language": language,
+            "draft": fallback,
+            "facts": {
+                key: value
+                for key, value in facts.items()
+                if key not in {"answer", "conversational"}
+            },
+        }
         try:
-            style = self._chat(
-                _STYLE,
-                {
-                    "language": language,
-                    "direct": fallback,
-                    "conversational": facts.get("conversational", fallback),
-                },
-                ReplyPresentation,
-                timeout=3,
-                tokens=36,
+            reply = self._chat(
+                _WRITE, payload, WrittenReply, timeout=15, tokens=360
             )
-            if isinstance(style, ReplyPresentation):
-                text = (
-                    facts.get("conversational", fallback)
-                    if style.opening == "conversational"
-                    else fallback
-                )
-                return (
-                    text.replace("\n", "\n\n") if style.paragraphs else text
-                ), "model"
+            if isinstance(reply, WrittenReply):
+                text = reply.text.strip()
+                if grounded_reply(text, fallback, facts):
+                    return text, "model"
+                return fallback, "fallback"
+        except TimeoutError:
+            return fallback, "fallback"
         except MODEL_ERRORS + (ValidationError,):
             pass
         return fallback, "fallback"
+
+    def plan(self, payload: dict) -> PlanChoice | None:
+        """Choose one of the offered catalog actions. Never invents an action."""
+        if monotonic() < self._retry_after:
+            return None
+        try:
+            return self._chat(_PLAN, payload, PlanChoice, timeout=12, tokens=160)
+        except TimeoutError:
+            self._retry_after = monotonic() + 12
+        except MODEL_ERRORS + (ValidationError,):
+            pass
+        return None
+
+    def judge_identity(self, subject: str, title: str, specs: dict) -> bool | None:
+        if monotonic() < self._retry_after:
+            return None
+        try:
+            result = self._chat(
+                _JUDGE,
+                {"shopper_wants": subject, "listing_title": title, "specs": specs},
+                IdentityJudgment,
+                timeout=8,
+                tokens=20,
+            )
+        except TimeoutError:
+            self._retry_after = monotonic() + 12
+            return None
+        except MODEL_ERRORS + (ValidationError,):
+            return None
+        return {"yes": True, "no": False}.get(result.verdict)
 
 
 _ONES = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen"
@@ -239,16 +338,65 @@ def _word_amount(match: re.Match) -> str:
     return str(total + current)
 
 
+_FR_UNITS = {
+    "zero": 0, "un": 1, "une": 1, "deux": 2, "trois": 3, "quatre": 4, "cinq": 5,
+    "six": 6, "sept": 7, "huit": 8, "neuf": 9, "dix": 10, "onze": 11, "douze": 12,
+    "treize": 13, "quatorze": 14, "quinze": 15, "seize": 16, "vingt": 20,
+    "vingts": 20, "trente": 30, "quarante": 40, "cinquante": 50, "soixante": 60,
+}
+_FR_WORD = r"(?:" + "|".join(sorted(_FR_UNITS, key=len, reverse=True)) + r"|cents?|mille|et)"
+_FRENCH_AMOUNT = re.compile(
+    rf"\b{_FR_WORD}(?:[\s-]+{_FR_WORD})*\b(?=\s*(?:tnd|dt|dinars?)\b|[.!?]?\s*$)",
+    re.I,
+)
+
+
+def _french_value(tokens: list[str]) -> int | None:
+    total = current = 0
+    previous = None
+    for token in tokens:
+        if token == "et":
+            previous = token
+            continue
+        if token == "mille":
+            total += (current or 1) * 1000
+            current = 0
+        elif token in {"cent", "cents"}:
+            current = (current or 1) * 100
+        elif token in {"vingt", "vingts"} and previous == "quatre":
+            current += 80 - 4
+        elif token in _FR_UNITS:
+            value = _FR_UNITS[token]
+            # "soixante-dix", "quatre-vingt-dix" and the teens after them.
+            if value in range(10, 17) and current % 100 in {60, 80}:
+                current += value
+            else:
+                current += value
+        else:
+            return None
+        previous = token
+    return total + current
+
+
+def _french_amount(match: re.Match) -> str:
+    tokens = [t for t in re.split(r"[\s-]+", match[0].lower()) if t]
+    # A lone small word ("un", "deux") is a quantity, not a written price.
+    priced = re.match(r"\s*(?:tnd|dt|dinars?)\b", match.string[match.end() :], re.I)
+    if (
+        not any(t in {"mille", "cent", "cents"} for t in tokens)
+        and len(tokens) < 2
+        and not priced
+    ):
+        return match[0]
+    if tokens and tokens[0] == "et":
+        return match[0]
+    value = _french_value(tokens)
+    return str(value) if value else match[0]
+
+
 def normalize_budget_words(text: str) -> str:
     """Normalize common written budget amounts in ordinary shopper phrasing."""
-    text = re.sub(
-        r"\b(?:mille cinq cents|deux mille|mille)\b",
-        lambda m: {"mille cinq cents": "1500", "deux mille": "2000", "mille": "1000"}[
-            m[0].lower()
-        ],
-        text,
-        flags=re.I,
-    )
+    text = _FRENCH_AMOUNT.sub(_french_amount, text)
     if re.search(
         r"\b(?:budget|dinars?|dt|tnd|under|below|make it|less than|up to|at most|between|at least|around)\b",
         text,

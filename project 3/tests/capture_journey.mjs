@@ -21,6 +21,9 @@ class FixtureElement {
   hasAttribute(key) { return key in this.attrs; }
   getAttribute(key) { return this.attrs[key] ?? null; }
   removeAttribute(key) { delete this.attrs[key]; }
+  setAttribute(key, value) { this.attrs[key] = String(value); }
+  // The fixture pages have no product photo.
+  querySelector() { return null; }
   cloneNode() {
     return new FixtureElement(this.tagName, this.attrs, this.children.map(child => child.cloneNode()), this.text);
   }

@@ -72,9 +72,34 @@ export async function captureInPage(target, kind, useCurrent, patterns) {
   for (const field of copy.querySelectorAll("input.js-cart-line-product-quantity")) {
     field.setAttribute("value", field.value);
   }
+  if (kind === "catalog") {
+    // Images are removed below; each product keeps one checked address of its
+    // own photo (same store, image file) so the panel can show it on a card.
+    const photo = node => {
+      const image = node.querySelector(".product-cover img, #product-images img, .thumbnail img, img");
+      const raw = image && (image.getAttribute("data-full-size-image-url") || image.getAttribute("data-src") || image.getAttribute("src"));
+      if (!raw) return null;
+      try {
+        const link = new URL(raw, target);
+        const safe = link.origin === url.origin && !link.username && !link.password &&
+          !unsafePath.test(link.pathname) && /\.(?:jpe?g|png|webp)$/i.test(link.pathname);
+        return safe ? link.origin + link.pathname : null;
+      } catch {
+        return null;
+      }
+    };
+    for (const card of copy.querySelectorAll("[data-id-product]")) {
+      const address = photo(card);
+      if (address) card.setAttribute("data-specialist-image", address);
+    }
+    if (productPath.test(url.pathname)) {
+      const address = photo(copy);
+      if (address) copy.setAttribute("data-specialist-image", address);
+    }
+  }
   copy.querySelectorAll("script, style, noscript, iframe, svg, img, picture, button, input:not(.js-cart-line-product-quantity)")
     .forEach(element => element.remove());
-  const attributes = new Set(["id", "class", "itemprop", "itemtype", "href", "content", "rel", "data-id-product", "data-id-product-attribute", "data-product-type", "value", "aria-disabled"]);
+  const attributes = new Set(["id", "class", "itemprop", "itemtype", "href", "content", "rel", "data-id-product", "data-id-product-attribute", "data-product-type", "value", "aria-disabled", "data-specialist-image"]);
   for (const element of [copy, ...copy.querySelectorAll("*")]) {
     for (const attribute of [...element.attributes]) {
       if (!attributes.has(attribute.name)) element.removeAttribute(attribute.name);
@@ -106,6 +131,44 @@ export async function captureInPage(target, kind, useCurrent, patterns) {
     }
   }
   let html = kind === "cart" || copy.tagName === "MAIN" ? copy.outerHTML : "<main>" + copy.outerHTML + "</main>";
+  if (kind === "catalog" && url.pathname === "/recherche") {
+    const routes = new Map();
+    for (const anchor of doc.querySelectorAll("header a[href], #header a[href], .breadcrumb a[href]")) {
+      try {
+        const link = new URL(anchor.getAttribute("href"), url);
+        const title = anchor.textContent.trim().replace(/\s+/g, " ");
+        if (link.origin === url.origin && !link.username && !link.password &&
+            !unsafePath.test(link.pathname) && /^\/[1-9][0-9]*-[a-z0-9_%.-]+$/i.test(link.pathname)
+            && title && title.length <= 120) routes.set(link.pathname, title);
+      } catch {
+        continue;
+      }
+    }
+    if (routes.size) {
+      const nav = document.createElement("nav");
+      nav.setAttribute("data-specialist-categories", "");
+      for (const [path, title] of [...routes].slice(0, 300)) {
+        const anchor = document.createElement("a");
+        anchor.href = url.origin + path;
+        anchor.textContent = title;
+        nav.append(anchor);
+      }
+      if (html.length + nav.outerHTML.length <= 500000) html += nav.outerHTML;
+    }
+  }
+  if (kind === "catalog" && !productPath.test(url.pathname)) {
+    // Pass the store's own price slider so the assistant can filter by price.
+    const slider = doc.querySelector("[data-slider-label][data-slider-unit]");
+    if (slider) {
+      const nav = document.createElement("nav");
+      nav.setAttribute("data-specialist-price", "");
+      for (const key of ["label", "unit", "min", "max"]) {
+        const value = (slider.getAttribute("data-slider-" + key) || "").trim().slice(0, 40);
+        if (value) nav.setAttribute("data-" + key, value);
+      }
+      if (html.length + nav.outerHTML.length <= 500000) html += nav.outerHTML;
+    }
+  }
   if (kind === "catalog") {
     const canonical = doc.querySelector("link[rel=canonical][href]");
     if (canonical) {

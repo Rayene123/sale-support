@@ -17,6 +17,7 @@ from specialist_agent.fixture_demo import (
     ZENITH,
     run_demo,
 )
+from specialist_agent.relevance import ranked_categories
 from specialist_agent.researcher import DEFAULT_CATALOG, TunisianetResearcher
 from specialist_agent.tunisianet import BASE_URL, page_target, parse_page
 
@@ -207,3 +208,50 @@ def test_real_parser_and_graph_take_different_routes_on_different_evidence():
         and finding.verdict == "fail"
         for finding in adapted.findings
     )
+
+
+@pytest.mark.parametrize(
+    "query, entries, expected",
+    [
+        (
+            "smartphone",
+            (
+                ("Telephone Portable", "9100-portable"),
+                ("Telephone Fixe", "9101-fixe"),
+                ("Smartphones", "9102-smartphones"),
+            ),
+            ("9102-smartphones",),
+        ),
+        (
+            "tondeuse",
+            (
+                ("Tondeuses thermiques", "9103-thermiques"),
+                ("Tondeuses", "9104-catalogue"),
+                ("Accessoires pour tondeuses", "9105-pieces"),
+            ),
+            ("9104-catalogue", "9103-thermiques"),
+        ),
+        (
+            "laptop",
+            (
+                ("Ordinateurs portables", "9106-ordinateurs"),
+                ("Laptops", "9107-catalogue"),
+            ),
+            ("9107-catalogue", "9106-ordinateurs"),
+        ),
+    ],
+)
+def test_discovered_categories_prefer_exact_designations_regardless_of_menu_order(
+    query, entries, expected
+):
+    for links in (entries, tuple(reversed(entries))):
+        nav = (
+            "<nav data-specialist-categories>"
+            + "".join(f'<a href="/{route}">{name}</a>' for name, route in links)
+            + "</nav>"
+        )
+        html = '<div id="product-search-no-matches"></div>' + nav
+        parsed = parse_page(observation(f"{BASE_URL}/recherche?s={query}", html))
+        assert ranked_categories(query, parsed.category_links) == tuple(
+            f"{BASE_URL}/{route}" for route in expected
+        )

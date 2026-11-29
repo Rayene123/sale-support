@@ -1,7 +1,7 @@
 """Choose a bounded catalog action from product evidence and previous reads."""
 
 from collections import Counter
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from .contracts import (
     Offer,
@@ -72,7 +72,12 @@ def _candidate_rank(offer: Offer, requirements: Requirements) -> tuple:
             conflicts + (0 if relevance else 1),
             False,
             -len(evidence),
-            (-price if requirements.ranking == "near_budget" else price)
+            (
+                -price
+                if _seek_budget_value(requirements)
+                or requirements.ranking == "near_budget"
+                else price
+            )
             if type(price) is int
             else 10**12,
             offer.listing_id,
@@ -100,6 +105,65 @@ def _candidate_rank(offer: Offer, requirements: Requirements) -> tuple:
         -len(evidence),
         price if isinstance(price, int) else 10**12,
         offer.listing_id,
+    )
+
+
+def _seek_budget_value(requirements: Requirements) -> bool:
+    return (
+        requirements.category == "catalog"
+        and requirements.ranking == "value"
+        and requirements.max_price_millimes is not None
+    )
+
+
+def _browse_scope(url: str) -> tuple:
+    parts = urlsplit(url)
+    query = tuple(
+        sorted((key, value) for key, value in parse_qsl(parts.query) if key != "page")
+    )
+    return parts.path, query
+
+
+def _next_budget_page(context: ResearchContext, attempts, browsed) -> str | None:
+    # Reserve detail reads so catalog discovery cannot use up the whole run.
+    requirements = context.requirements
+    if not _seek_budget_value(requirements) or (context.remaining_reads or 0) <= 3:
+        return None
+    last_browse = next(
+        (
+            attempt.request.url
+            for attempt in reversed(attempts)
+            if attempt.request.operation == "browse" and attempt.outcome == "parsed"
+        ),
+        None,
+    )
+    if not last_browse or dict(parse_qsl(urlsplit(last_browse).query)).get(
+        "order"
+    ) not in {None, "product.price.asc"}:
+        return None
+    subject = requirements.subject or requirements.query
+    prices = [
+        item.value
+        for offer in context.offers
+        if offer_identity(subject, offer) is True
+        for item in offer.evidence
+        if item.source == "listing"
+        and item.url == last_browse
+        and item.field == "price_millimes"
+        and type(item.value) is int
+    ]
+    if not prices or max(prices) >= requirements.max_price_millimes:
+        return None
+    scope = _browse_scope(last_browse)
+    return next(
+        (
+            url
+            for url in reversed(context.next_pages)
+            if url not in browsed
+            and page_target(url) == url
+            and _browse_scope(url) == scope
+        ),
+        None,
     )
 
 
@@ -221,29 +285,55 @@ class TunisianetResearcher:
             ),
             key=lambda offer: _candidate_rank(offer, context.requirements),
         )
-        if (
-            context.requirements.category == "catalog"
-            and context.requirements.ranking == "value"
-        ):
-            inspected = sum(
-                attempt.request.operation == "inspect" for attempt in attempts
-            )
-            if inspected == 1:
-                # Inspect a different price tier before spending all reads on cheap lookalikes.
-                pending_offers.sort(
-                    key=lambda offer: (
-                        _candidate_rank(offer, context.requirements)[0],
-                        -max(
-                            (
-                                item.value
-                                for item in offer.evidence
-                                if item.field == "price_millimes"
-                                and type(item.value) is int
-                            ),
-                            default=-1,
-                        ),
-                    )
+        subject = context.requirements.subject or context.requirements.query
+        catalog_search = subject and context.requirements.category == "catalog"
+        can_discover = context.remaining_reads is None or context.remaining_reads > 1
+        if catalog_search and not context.start_url and can_discover:
+            # With a ceiling, prefer collecting a scoped price range before
+            # inspecting individual cards from a broader search.
+            budget_value = _seek_budget_value(context.requirements)
+            query_only = all(urlsplit(url).path == SEARCH for url in browsed)
+            if not any(
+                _candidate_rank(offer, context.requirements)[0] == 0
+                for offer in pending_offers
+            ) or (budget_value and query_only):
+                order = (
+                    "product.price.asc"
+                    if context.requirements.max_price_millimes is not None
+                    or context.requirements.ranking == "cheapest"
+                    else None
                 )
+                for url in context.category_pages:
+                    target = url + ("?order=" + order if order else "")
+                    if page_target(target) == target and target not in browsed:
+                        return PageIntent(
+                            operation="browse",
+                            url=target,
+                            reason="browse_retailer_category",
+                        )
+
+        if next_page := _next_budget_page(context, attempts, browsed):
+            return PageIntent(
+                operation="browse", url=next_page, reason="scout_budget_price_range"
+            )
+
+        if _seek_budget_value(context.requirements) and len(inspected_ids) == 1:
+            # The first read checks a near-limit option. Give a lower price
+            # tier a detail read too when one is available.
+            pending_offers.sort(
+                key=lambda offer: (
+                    _candidate_rank(offer, context.requirements)[0],
+                    min(
+                        (
+                            item.value
+                            for item in offer.evidence
+                            if item.field == "price_millimes"
+                            and type(item.value) is int
+                        ),
+                        default=10**12,
+                    ),
+                )
+            )
         for offer in pending_offers:
             if _candidate_rank(offer, context.requirements)[0]:
                 break
@@ -276,16 +366,7 @@ class TunisianetResearcher:
             return PageIntent(
                 operation="browse", url=targeted, reason="refine_search_by_requirements"
             )
-        subject = context.requirements.subject or context.requirements.query
-        if (
-            subject
-            and context.requirements.category == "catalog"
-            and not inspected_ids
-            and not any(
-                attempt.request.reason == "inspect_unresolved_identity"
-                for attempt in attempts
-            )
-        ):
+        if catalog_search and (not inspected_ids or not can_discover):
             unresolved = next(
                 (
                     offer

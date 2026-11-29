@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 
-import { CART, CHECKOUT, STORE, catalogUrl } from "../chrome-extension/retailer.js";
+import { CART, CHECKOUT, STORE, catalogPatterns, catalogUrl, captureInPage } from "../chrome-extension/retailer.js";
 import { stepCaption } from "../chrome-extension/graph-view.js";
 
 const EXTENSION = "dokmblpnaaemhmjpoeghookcbcgpcgdm";
@@ -16,6 +16,7 @@ let checkoutStatus = "changed";
 let onMessage;
 let nativeFailure = null;
 let bridgeReply = null;
+let checkoutReplies = [];
 
 globalThis.chrome = {
   runtime: {
@@ -57,9 +58,14 @@ globalThis.chrome = {
       return [{ id: 9, status: "complete", url: CART }];
     },
     async create(settings) { browserCalls.push(["open", settings]); return { id: 10 }; },
+    async get(id) { return { id, status: "complete", url: CHECKOUT }; },
   },
   scripting: {
-    async executeScript({ args }) {
+    async executeScript({ func, args }) {
+      if (func.name === "checkoutInPage") {
+        browserCalls.push(["checkout", args]);
+        return [{ result: checkoutReplies.shift() }];
+      }
       browserCalls.push(["capture", args]);
       return [{ result: { html: cartCapture } }];
     },
@@ -79,6 +85,8 @@ test("manifest declares the side panel and narrow shopping and local service ori
   assert.equal(manifest.side_panel.default_path, "panel.html");
   assert.deepEqual(manifest.host_permissions, [STORE + "/*"]);
   assert.ok(manifest.permissions.includes("nativeMessaging"));
+  // The cart watcher runs only on the store's own pages.
+  for (const script of manifest.content_scripts) assert.deepEqual(script.matches, [STORE + "/*"]);
   const hash = createHash("sha256").update(Buffer.from(manifest.key, "base64")).digest("hex");
   assert.equal([...hash.slice(0, 32)].map(char => String.fromCharCode(97 + parseInt(char, 16))).join(""), EXTENSION);
 });
@@ -182,4 +190,73 @@ test("a current availability check bypasses the inspection cache", async () => {
   } finally {
     bridgeReply = null;
   }
+});
+
+test("catalog capture keeps current retailer category links and drops foreign navigation", async () => {
+  const url = STORE + "/recherche?s=tondeuse";
+  const html = "<main><div id=\"js-product-list\"></div></main>";
+  const root = { tagName: "MAIN", attributes: [], outerHTML: html, querySelectorAll: () => [] };
+  const link = (href, label) => ({ getAttribute: () => href, textContent: label });
+  const previous = { document: globalThis.document, location: globalThis.location };
+  globalThis.location = new URL(url);
+  globalThis.document = {
+    querySelector: selector => selector === "#main" ? { cloneNode: () => root } : null,
+    querySelectorAll: () => [
+      link("/998-tondeuses?ignored=value", "Tondeuses"),
+      link("https://example.org/997-tondeuses", "Foreign"),
+      link("/catalogue/974-produit.html", "A product"),
+    ],
+    createElement: kind => kind === "a" ? {
+      get outerHTML() { return '<a href="' + this.href + '">' + this.textContent + "</a>"; },
+    } : {
+      links: [],
+      setAttribute() {},
+      append(node) { this.links.push(node); },
+      get outerHTML() { return '<nav data-specialist-categories="">' + this.links.map(node => node.outerHTML).join("") + "</nav>"; },
+    },
+  };
+  try {
+    const result = await captureInPage(url, "catalog", true, catalogPatterns);
+    assert.equal(result.html, html + '<nav data-specialist-categories=""><a href="' + STORE + '/998-tondeuses">Tondeuses</a></nav>');
+  } finally {
+    Object.assign(globalThis, previous);
+  }
+});
+
+test("the agent fills checkout step by step and stops at payment for the shopper", async () => {
+  checkoutReplies = [
+    { step: "personal-information", clicked: true, errors: [] },
+    { step: "addresses", clicked: true, errors: [] },
+    { step: "delivery", clicked: true, errors: [] },
+    { step: "payment", errors: [], payments: [{ id: "payment-option-1", label: "Paiement à la livraison" }] },
+  ];
+  const before = browserCalls.length;
+  const profile = { firstName: "A", lastName: "B" };
+  const result = (await send({ type: "checkoutFill", profile, consent: true })).value;
+  assert.equal(result.step, "payment");
+  assert.deepEqual(result.done, ["personal-information", "addresses", "delivery"]);
+  const calls = browserCalls.slice(before).filter(([kind]) => kind === "checkout");
+  assert.equal(calls.length, 4);
+  for (const [, args] of calls) assert.deepEqual(args, ["fill", profile, { consent: true }]);
+});
+
+test("a step the page refuses twice is handed back with the page's message", async () => {
+  checkoutReplies = [
+    { step: "addresses", clicked: true, errors: [] },
+    { step: "addresses", clicked: true, errors: ["Code postal invalide"] },
+  ];
+  const result = (await send({ type: "checkoutFill", profile: {}, consent: false })).value;
+  assert.equal(result.clicked, false);
+  assert.deepEqual(result.needs, ["Code postal invalide"]);
+});
+
+test("the order is placed only by the place request, with the chosen payment", async () => {
+  checkoutReplies = [{ step: "payment", placed: true, errors: [] }];
+  const before = browserCalls.length;
+  const result = (await send({ type: "checkoutPlace", payment: "payment-option-1", consent: true })).value;
+  const calls = browserCalls.slice(before).filter(([kind]) => kind === "checkout");
+  assert.deepEqual(calls[0], ["checkout", ["place", null, { payment: "payment-option-1", consent: true }]]);
+  // The tab is still on the checkout address in this stand-in, so only a read follows.
+  assert.deepEqual(calls.slice(1).map(([, args]) => args[0]), ["read"]);
+  assert.equal(result.status, "checkout");
 });

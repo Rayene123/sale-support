@@ -19,10 +19,13 @@ from .contracts import Contract, PageObservation, Requirements
 from .coordinator import Coordinator
 from .conversation import Conversation, TurnRequest, TurnResult
 from .language import LocalLanguage
+from .agent import AgentResearcher
+from .agent_model import OllamaAgent, make_agent
+from .assistant import BUILD, Assistant, DirectedResearcher
 from .researcher import TunisianetResearcher
 from .response import OllamaResponseWriter, render_response
 from .tunisianet import page_target
-from .verifier import CatalogVerifier, verified_case_view
+from .verifier import CatalogVerifier, set_identity_judge, verified_case_view
 from .shopping_answer import case_facts, project_cards
 
 BODY_LIMIT = 2_500_000
@@ -73,18 +76,34 @@ class Bridge:
 
     def dispatch(self, method: str, path: str, body: dict) -> tuple[int, dict]:
         if (method, path) == ("GET", "/v1/health"):
-            language = self.conversation.language if self.conversation else None
+            model = getattr(self.conversation, "model", None)
+            if model is not None:
+                status = model.status()
+                return 200, {
+                    "ready": True,
+                    "response_model": status["ok"],
+                    "local_model": status["model"],
+                    "model_status": status["status"],
+                    "mode": "assistant" if status["ok"] else "basic rules (local model offline)",
+                    "build": BUILD,
+                }
             return 200, {
                 "ready": True,
-                "response_model": self.writer is not None or language is not None,
-                "local_model": getattr(language, "model", None),
+                "response_model": self.writer is not None,
+                "local_model": None,
+                "model_status": "no local model configured",
+                "mode": "basic rules",
             }
         if self.conversation:
             if (method, path) == ("POST", "/v1/turn"):
                 return 200, self.conversation.start(TurnRequest.model_validate(body))
-            match = re.fullmatch(r"/v1/turns/([a-f0-9]{32})/(trace|resume)", path)
+            match = re.fullmatch(r"/v1/turns/([a-f0-9]{32})(?:/(trace|resume|cancel))?", path)
             if match:
                 turn_id, action = match.groups()
+                if method == "GET" and action is None and hasattr(self.conversation, "get"):
+                    return 200, self.conversation.get(turn_id)
+                if method == "POST" and action == "cancel" and hasattr(self.conversation, "cancel"):
+                    return 200, self.conversation.cancel(turn_id)
                 if method == "GET" and action == "trace":
                     return 200, self.conversation.trace(turn_id)
                 if method == "POST" and action == "resume":
@@ -173,14 +192,30 @@ def open_bridge(
     response_model: str | None = None,
     *,
     language: LocalLanguage | None = None,
+    agent: OllamaAgent | None = None,
 ):
+    researcher = TunisianetResearcher()
+    if language is not None and callable(getattr(language, "plan", None)):
+        # The model plans each catalog step; the rule policy is its fallback.
+        researcher = AgentResearcher(researcher, language)
+    if language is not None and callable(getattr(language, "judge_identity", None)):
+        set_identity_judge(language.judge_identity)
+    else:
+        set_identity_judge(None)
+    # The assistant reads exactly the pages its model chooses.
+    researcher = DirectedResearcher(researcher)
     with SqliteSaver.from_conn_string(path) as saver:
         bridge = Bridge(
-            Coordinator(TunisianetResearcher(), CatalogVerifier(), saver),
+            Coordinator(researcher, CatalogVerifier(), saver),
             CartCoordinator(saver),
             response_model,
         )
-        bridge.conversation = Conversation(bridge.coordinator, saver, language)
+        rules = Conversation(bridge.coordinator, saver, language)
+        bridge.conversation = (
+            Assistant(bridge.coordinator, saver, agent, fallback=rules)
+            if agent is not None
+            else rules
+        )
         yield bridge
 
 
@@ -301,8 +336,13 @@ def main() -> None:
     token = pairing_path.read_text(encoding="ascii").strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
         parser.error("The local pairing token is invalid.")
+    agent = make_agent(args.response_model)
+    agent.warm_up()
     with open_bridge(
-        str(args.data_dir / "extension.sqlite3"), args.response_model
+        str(args.data_dir / "extension.sqlite3"),
+        args.response_model,
+        language=LocalLanguage(agent.model),
+        agent=agent,
     ) as bridge:
         with ThreadingHTTPServer(
             ("127.0.0.1", 8767), make_handler(bridge, token)
