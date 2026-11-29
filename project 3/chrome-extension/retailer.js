@@ -191,3 +191,78 @@ export async function captureInPage(target, kind, useCurrent, patterns) {
   if (html.length > 500000) return { error: "unsupported_page" };
   return { html, ...(kind === "catalog" && useCurrent && samePage ? { historical: true } : {}) };
 }
+
+// Chrome serializes this function into a Tunisianet tab, like captureInPage.
+// It adds or removes the products the assistant asked for, the way the store's
+// own buttons do: the product page's add-to-cart form (with its own token) and
+// the cart page's remove link. Only product pages of the store are accepted.
+export async function cartChangeInPage(items, patterns) {
+  if (location.origin !== "https://www.tunisianet.com.tn") return items.map(item => ({ id: String(item.id), ok: false, error: "unavailable" }));
+  const productPath = new RegExp(patterns.product, "i");
+  const read = async path => {
+    const response = await fetch(path, { credentials: "same-origin", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(9000) });
+    if (!response.ok) throw new Error("page " + response.status);
+    return new DOMParser().parseFromString(await response.text(), "text/html");
+  };
+  const results = [];
+  for (const item of items.slice(0, 5)) {
+    const id = String(item.id);
+    try {
+      const url = new URL(item.url);
+      if (url.origin !== location.origin || !productPath.test(url.pathname) || !url.pathname.includes("/" + id + "-")) {
+        results.push({ id, ok: false, error: "not a store product page" });
+        continue;
+      }
+      if (item.action === "remove") {
+        const cart = await read("/panier?action=show");
+        const link = [...cart.querySelectorAll("a.remove-from-cart[href]")]
+          .map(anchor => new URL(anchor.getAttribute("href"), location.origin))
+          .find(link => link.origin === location.origin && link.searchParams.get("id_product") === id);
+        if (!link) {
+          results.push({ id, ok: false, error: "not in the cart" });
+          continue;
+        }
+        link.searchParams.set("ajax", "1");
+        link.searchParams.set("action", "update");
+        const response = await fetch(link.href, { credentials: "same-origin", headers: { Accept: "application/json" } });
+        results.push(response.ok ? { id, ok: true } : { id, ok: false, error: "the store refused (" + response.status + ")" });
+        continue;
+      }
+      const page = await read(url.pathname);
+      const form = page.querySelector("#add-to-cart-or-refresh");
+      const button = form?.querySelector("[data-button-action='add-to-cart']");
+      if (!form || !button) {
+        results.push({ id, ok: false, error: "the page has no add-to-cart button" });
+        continue;
+      }
+      if (button.disabled || button.hasAttribute("disabled")) {
+        results.push({ id, ok: false, error: "out of stock or not orderable" });
+        continue;
+      }
+      const action = new URL(form.getAttribute("action") || "/panier", location.origin);
+      if (action.origin !== location.origin) {
+        results.push({ id, ok: false, error: "unexpected form" });
+        continue;
+      }
+      const body = new URLSearchParams();
+      for (const field of form.querySelectorAll("input[name], select[name]")) {
+        if ((field.type === "radio" || field.type === "checkbox") && !field.checked) continue;
+        body.set(field.name, field.value);
+      }
+      body.set("qty", String(Math.min(10, Math.max(1, Number(item.quantity) || 1))));
+      body.set("add", "1");
+      body.set("action", "update");
+      body.set("ajax", "1");
+      const response = await fetch(action.href, {
+        method: "POST", credentials: "same-origin", body,
+        headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
+      });
+      const reply = await response.json().catch(() => null);
+      const problem = reply && (reply.hasError || reply.success === false) ? [].concat(reply.errors || []).join(" ").slice(0, 160) || "the store refused" : null;
+      results.push(response.ok && reply && !problem ? { id, ok: true } : { id, ok: false, error: problem || "the store refused (" + response.status + ")" });
+    } catch (error) {
+      results.push({ id, ok: false, error: String(error.message || error).slice(0, 160) });
+    }
+  }
+  return results;
+}

@@ -62,6 +62,10 @@ globalThis.chrome = {
   },
   scripting: {
     async executeScript({ func, args }) {
+      if (func.name === "cartChangeInPage") {
+        browserCalls.push(["cartChange", args]);
+        return [{ result: args[0].map(item => ({ id: item.id, ok: true })) }];
+      }
       if (func.name === "checkoutInPage") {
         browserCalls.push(["checkout", args]);
         return [{ result: checkoutReplies.shift() }];
@@ -259,4 +263,33 @@ test("the order is placed only by the place request, with the chosen payment", a
   // The tab is still on the checkout address in this stand-in, so only a read follows.
   assert.deepEqual(calls.slice(1).map(([, args]) => args[0]), ["read"]);
   assert.equal(result.status, "checkout");
+});
+
+test("a cart change from the assistant is made in a store tab, then the cart is read for it", async () => {
+  const turnId = "c".repeat(32);
+  const product = STORE + "/tapis-souris-tunisie/23478-tapis-souris-noir.html";
+  const items = [
+    { action: "add", id: "23478", url: product, quantity: 1 },
+    { action: "add", id: "666", url: "https://evil.example/666-x.html", quantity: 1 },
+  ];
+  const resumed = [];
+  bridgeReply = request => {
+    if (request.path === "/v1/turn") return { turn_id: turnId, pending: "cart_change", cart_change: { items } };
+    resumed.push(request.body);
+    return { turn_id: turnId, pending: null, reply: "Added." };
+  };
+  const before = browserCalls.length;
+  try {
+    const turn = (await send({ type: "chat", text: "add it to my cart" })).value;
+    assert.equal(turn.reply, "Added.");
+  } finally {
+    bridgeReply = null;
+  }
+  // Only the store's own product page reaches the page script.
+  const changes = browserCalls.slice(before).filter(([kind]) => kind === "cartChange");
+  assert.deepEqual(changes.map(([, args]) => args[0]), [[items[0]]]);
+  assert.equal(resumed.length, 1);
+  assert.equal(resumed[0].kind, "cart_change");
+  assert.equal(resumed[0].html, cartCapture);
+  assert.deepEqual(resumed[0].changes, [{ id: "23478", ok: true }]);
 });

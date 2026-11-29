@@ -75,7 +75,8 @@ You work by calling tools. Each tool reads a real Tunisianet page in the shopper
 - require (on search_products and open_category) lists specs that must match, such as ["RTX 3050", "32 Go"]. The tool then reads every result page, keeps only products whose title or summary contains every term, and returns the closest products with what they miss when none match. A number is a minimum: "144 Hz" also matches 165 Hz and 180 Hz, and "32 Go" matches 64 Go; those are full matches, not alternatives. Write "exactly 144 Hz" only when the shopper said exactly. Use | between other acceptable alternatives: "USB-C|Type-C". Put specs in require, never in the query.
 - open_category opens a category that an earlier result listed.
 - open_product opens one product page and returns its current price, stock and full specifications. Open the two or three best candidates before you recommend; you may call it several times in one step.
-- read_cart reads the shopper's Tunisianet cart, including delivery and the total. You can only read it: you cannot add products, change the cart or check out, so never offer to. The shopper adds products from the cards.
+- read_cart reads the shopper's Tunisianet cart, including delivery and the total.
+- add_to_cart adds products to the shopper's Tunisianet cart, and remove_from_cart takes products out of it. Use them only when the shopper asks you to change the cart, never on your own and never as an offer. Use the ids of products from results, from your last answer or from the cart; "the ones you suggested" means the products of your last answer. The result shows the cart afterwards: say what was added or removed, by name, and the new total. If a product could not be added (for example it is out of stock), say so plainly. You cannot check out or pay: the shopper does that from the Cart tab.
 - answer sends your final reply, with your picks for each part.
 
 How to shop well:
@@ -187,6 +188,22 @@ TOOLS = [
     ),
     _tool("read_cart", "Read the shopper's Tunisianet cart.", dict(_PLANNED)),
     _tool(
+        "add_to_cart",
+        "Add products to the shopper's Tunisianet cart. Only when the shopper asks for it.",
+        {
+            "products": {"type": "array", "items": {"type": "string"}, "description": "Product ids from results, your last answer or the cart"},
+            "quantity": {"type": "integer", "description": "How many of each, default 1"},
+        }
+        | _PLANNED,
+        ["products"],
+    ),
+    _tool(
+        "remove_from_cart",
+        "Remove products from the shopper's Tunisianet cart. Only when the shopper asks for it.",
+        {"products": {"type": "array", "items": {"type": "string"}, "description": "Product ids of cart lines"}} | _PLANNED,
+        ["products"],
+    ),
+    _tool(
         "answer",
         "Send the final reply to the shopper.",
         {
@@ -235,6 +252,7 @@ class AgentState(TypedDict, total=False):
     child_case_id: str | None
     job: dict | None
     done_calls: list[str]
+    recommended: list[str]
     turn_seen: list[str]
     reads: int
     steps: int
@@ -510,16 +528,25 @@ _GUESS = re.compile(
 )
 # A sentence offering to add to, change, or check out the cart.
 _CART_OFFER = re.compile(
-    r"(?i)\b(?:add (?:it|them|this|these|one|that|the \w+)?\s*(?:\w+ )?to (?:your |the )?cart|"
-    r"add (?:it|them|this|these|one|that) directly|proceed (?:to|with) (?:the )?checkout|"
-    r"ajouter (?:au|à votre) panier|passer (?:la )?commande)\b"
+    r"(?i)\b(?:add\b[^.!?]{0,60}\bto (?:your |the )?cart|proceed (?:to|with) (?:the )?checkout|"
+    r"ajouter\b[^.!?]{0,60}\b(?:au|à votre|dans votre) panier|passer (?:la )?commande)\b"
+)
+# A sentence that asks or offers rather than reports ("Would you like me to...").
+_OFFERING = re.compile(
+    r"(?i)\?\s*$|\b(?:would you like|do you want|want me to|shall i|should i|i can also|let me know if|"
+    r"souhaitez|voulez|je peux|dites-moi si)\b"
 )
 
 
 def _without_cart_offers(message: str) -> str:
-    """Drop the sentences that offer a cart action the assistant cannot take."""
+    """Drop sentences that offer a cart action the shopper did not ask for.
+
+    The assistant changes the cart only on request, so an offer to add or to
+    check out is removed; a sentence that reports what was or was not added
+    stays.
+    """
     parts = re.split(r"(?<=[.!?])(\s+)", message)
-    kept = "".join(part for part in parts if not _CART_OFFER.search(part)).strip()
+    kept = "".join(part for part in parts if not (_CART_OFFER.search(part) and _OFFERING.search(part))).strip()
     return kept or message
 
 
@@ -633,7 +660,7 @@ class Assistant:
         prior = self.graph.get_state(self.config(request.prior_turn_id)).values
         return {
             key: prior.get(key)
-            for key in ("memory", "products", "categories", "price_filter", "cart", "amounts")
+            for key in ("memory", "products", "categories", "price_filter", "cart", "amounts", "recommended")
             if prior.get(key) is not None
         }
 
@@ -656,6 +683,12 @@ class Assistant:
             for key, item in list(products.items())[-12:]:
                 price = item.get("price") or item.get("listed_price") or "price not read"
                 lines.append(f"- {key}: {item['title']} ({price})")
+        recommended = [key for key in state.get("recommended", []) if key in products]
+        if recommended:
+            lines.append(
+                "Your last answer recommended (id: title): "
+                + "; ".join(f"{key}: {products[key]['title']}" for key in recommended)
+            )
         cart = state.get("cart")
         if cart:
             rows = "; ".join(
@@ -1061,7 +1094,7 @@ class Assistant:
     @staticmethod
     def _strip_ids(message, ids) -> str:
         for ident in ids:
-            message = re.sub(rf"\s*[(\[]\s*(?:id|réf|ref)?\s*[:#°]?\s*{ident}\s*[)\]]", "", message, flags=re.I)
+            message = re.sub(rf"\s*[(\[]\s*(?:(?:product|produit)\s+)?(?:id|réf|ref)?\s*[:#°]?\s*{ident}\s*[)\]]", "", message, flags=re.I)
             message = re.sub(rf"(?i)\b(?:id|réf|ref)\s*[:#°]?\s*{ident}\b[,;]?\s*", "", message)
         return message
 
@@ -1091,6 +1124,17 @@ class Assistant:
             }
         if name == "read_cart":
             return base | {"pending": "cart", "job": {"tool": name, "args": args}, "events": _event(state, "tool", "read_cart", started)}
+        if name in {"add_to_cart", "remove_from_cart"}:
+            items = self._cart_items(state, name, args)
+            if isinstance(items, str):
+                return base | self._tool_result(state, name, {"error": items}) | {
+                    "events": _event(state, "tool_refused", f"{name}: {items}", started)
+                }
+            return base | {
+                "pending": "cart_change",
+                "job": {"tool": name, "args": args, "items": items},
+                "events": _event(state, "tool", f"{name} {', '.join(item['id'] for item in items)}", started),
+            }
         anchor = self._unread_anchor(state) if name in {"search_products", "open_category"} else None
         if anchor:
             # An accessory is judged against the product it is for: read that
@@ -1134,6 +1178,28 @@ class Assistant:
             job |= {"query": query, "tried": [], "require": require, "auto_require": []}
             return base | done | self._read(state, job, started)
         return base | self._tool_result(state, name, {"error": f"Unknown tool {name}."})
+
+    @staticmethod
+    def _cart_items(state, name, args):
+        """The products a cart change is for, as the browser needs them, or why not."""
+        raw = args.get("products")
+        ids = [re.sub(r"\D", "", str(value)) for value in (raw if isinstance(raw, list) else [raw]) if value]
+        ids = list(dict.fromkeys(i for i in ids if i))[:5]
+        if not ids:
+            return "Name the products by their ids."
+        products = state.get("products", {})
+        in_cart = {line["id"] for line in (state.get("cart") or {}).get("items", []) if line.get("id")}
+        unknown = [i for i in ids if i not in products or not products[i].get("url")]
+        if unknown:
+            return "Unknown product ids: " + ", ".join(unknown) + ". Use ids from results, your last answer or the cart."
+        if name == "remove_from_cart":
+            missing = [i for i in ids if i not in in_cart]
+            if missing and state.get("cart") is not None:
+                return "Not in the cart when last read: " + ", ".join(missing) + ". Read the cart first."
+            return [{"action": "remove", "id": i, "url": products[i]["url"]} for i in ids]
+        quantity = args.get("quantity")
+        quantity = int(quantity) if isinstance(quantity, (int, float)) and 1 <= quantity <= 10 else 1
+        return [{"action": "add", "id": i, "url": products[i]["url"], "quantity": quantity} for i in ids]
 
     @staticmethod
     def _is_accessory_request(state) -> bool:
@@ -1254,13 +1320,30 @@ class Assistant:
         cleared = {"pending": None, "job": None}
         if pending == "cart":
             return cleared | self._absorb_cart(state, provided, started)
+        if pending == "cart_change":
+            return cleared | self._absorb_cart_change(state, job, provided, started)
         return cleared | self._absorb_case(state, job, started)
 
-    def _absorb_cart(self, state, provided, started):
+    def _absorb_cart_change(self, state, job, provided, started):
+        products = state.get("products", {})
+        done = {change.id: change for change in provided.changes or []}
+        verb = "added" if job["tool"] == "add_to_cart" else "removed"
+        report = []
+        for item in job["items"]:
+            change = done.get(item["id"])
+            line = {"id": item["id"], "title": products.get(item["id"], {}).get("title"), verb: bool(change and change.ok)}
+            if not line[verb]:
+                line["problem"] = (change.error if change else None) or "The browser did not make this change."
+            report.append(line)
+        summary = ", ".join(f"{line['id']} {'ok' if line[verb] else 'failed'}" for line in report)
+        update = self._absorb_cart(state, provided, started, tool=job["tool"], extra={"changes": report})
+        return update | {"events": _event(state | update, "cart_changed", f"{verb}: {summary}", started)}
+
+    def _absorb_cart(self, state, provided, started, tool="read_cart", extra=None):
         try:
             cart = parse_cart(provided.html or "")
         except CartReadError as error:
-            return self._tool_result(state, "read_cart", {"error": f"The cart could not be read: {error}"}) | {
+            return self._tool_result(state, tool, {**(extra or {}), "error": f"The cart could not be read: {error}"}) | {
                 "events": _event(state, "cart_failed", str(error), started)
             }
         items = [
@@ -1285,10 +1368,12 @@ class Assistant:
         payload = {k: v for k, v in snapshot.items() if v} if items else {"items": [], "note": "The cart is empty."}
         if items and cart.delivery:
             payload["note"] = "The total includes the delivery line."
+        if extra:
+            payload = {**extra, "cart_now": payload}
         amounts = set(state.get("amounts", []))
         for text in (cart.total, cart.subtotal, cart.delivery, *(i.unit_price for i in cart.items), *(i.line_total for i in cart.items)):
             amounts |= amounts_in(text or "")
-        return self._tool_result(state, "read_cart", payload) | {
+        return self._tool_result(state, tool, payload) | {
             "cart": snapshot,
             "products": products,
             "amounts": sorted(amounts),
@@ -1769,13 +1854,15 @@ class Assistant:
             {"role": "assistant", "content": final["message"]},
         ][-2 * MEMORY_TURNS:]
         seconds = time() - state.get("started_at", time())
+        shown = self._card_ids(state, final)
         return {
             "reply": final["message"],
+            "recommended": shown or state.get("recommended", []),
             "view": "cart" if final.get("open_cart") else None,
             "answer": {
                 "language": state.get("locale") or "en",
                 "decision": None,
-                "cards": self._cards(state, self._card_ids(state, final)),
+                "cards": self._cards(state, shown),
                 "source": final.get("source"),
             },
             "memory": memory,
@@ -1800,6 +1887,14 @@ class Assistant:
             result["case"] = verified_case_view(
                 self.coordinator.get(state["child_case_id"])
             ).model_dump(mode="json")
+        elif state.get("pending") == "cart_change":
+            # Only what the browser needs: which product pages, and how many.
+            result["cart_change"] = {
+                "items": [
+                    {key: item[key] for key in ("action", "id", "url", "quantity") if key in item}
+                    for item in (state.get("job") or {}).get("items", [])
+                ]
+            }
         elif not state.get("pending"):
             result |= {"reply": state["reply"], "view": state.get("view"), "answer": state.get("answer")}
         return result

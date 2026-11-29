@@ -159,6 +159,35 @@ function productCard(card, language, index = 0) {
   return node;
 }
 
+/** The photo, price and stock shown right under a product's name in a reply. */
+function productPhoto(card, language) {
+  const node = element("div", undefined, "product-inline");
+  const image = storeLink(card.image || "");
+  if (image) {
+    const picture = element("img", undefined, "product-photo");
+    picture.src = image;
+    picture.alt = card.title;
+    picture.loading = "lazy";
+    picture.addEventListener("error", () => picture.remove());
+    const link = storeAnchor(card.url, undefined, "photo-link");
+    if (link) {
+      link.append(picture);
+      node.append(link);
+    } else {
+      node.append(picture);
+    }
+  }
+  const facts = card.facts || [];
+  const pills = element("div", undefined, "pills");
+  const price = facts.find(fact => fact.field === "price_millimes");
+  const priceText = price ? dinars(price.value) : card.price;
+  if (priceText) pills.append(element("span", priceText, "pill price"));
+  const stock = stockText(facts, card.stock, language);
+  if (stock) pills.append(element("span", stock.text, "pill " + (stock.available ? "stock" : "muted")));
+  node.append(pills);
+  return node;
+}
+
 function stockText(facts, fallback, language) {
   const fact = facts.find(item => item.field === "availability" || item.field === "in_stock");
   const french = language === "fr";
@@ -225,12 +254,19 @@ function messageNode(message) {
   }
   const bubble = element("article", undefined, "message assistant");
   if (message.work?.steps?.length) bubble.append(workSummary(message.work));
-  bubble.append(renderReply(document, message.text, message.cards || []));
-  if (message.cards?.length) {
+  const cards = message.cards || [];
+  const reply = renderReply(document, message.text, cards, { productBlock: card => productPhoto(card, message.language) });
+  bubble.append(reply);
+  // A product the reply names shows its photo under its name; the others keep a card.
+  const shown = new Set(reply.shownCards || []);
+  const rest = cards.filter((_, index) => !shown.has(index));
+  if (rest.length) {
     const row = element("div", undefined, "cards");
-    message.cards.forEach((card, index) => row.append(productCard(card, message.language, index)));
+    rest.forEach((card, index) => row.append(productCard(card, message.language, shown.size ? 1 : index)));
     bubble.append(row);
-    const evidence = sources(message.cards);
+  }
+  if (cards.length) {
+    const evidence = sources(cards);
     if (evidence) bubble.append(evidence);
   }
   if (message.turnId) {
@@ -322,7 +358,13 @@ function hideLive() {
 function livePhase(event) {
   switch (event?.name) {
     case "model_planned": return "Planning the search…";
-    case "tool": return String(event.reason).startsWith("read_cart") ? "Reading your cart…" : "Reading Tunisianet…";
+    case "tool": {
+      const reason = String(event.reason);
+      if (reason.startsWith("read_cart")) return "Reading your cart…";
+      if (/^(add_to|remove_from)_cart/.test(reason)) return "Updating your cart…";
+      return "Reading Tunisianet…";
+    }
+    case "cart_changed": return "Checking your cart…";
     case "listing_reported": case "product_read": case "cart_read": return "Comparing what I found…";
     case "answer_check_failed": return "Double-checking the answer…";
     case "model_chose": return "Choosing the next step…";
@@ -364,6 +406,8 @@ const ui = {
       work: steps.length ? { seconds, steps } : undefined,
     }, { animate: !stopped });
     if (turn.view === "cart") selectView("cart");
+    // The agent changed the cart: read it again so the count and the Cart tab follow.
+    if ((turn.events || []).some(event => event.name === "cart_changed")) cartDirty = true;
   },
   failed(text, error) {
     hideLive();

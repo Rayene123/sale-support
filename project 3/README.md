@@ -18,7 +18,7 @@ The default local model is `qwen3.5:9b`. Start Ollama to use it. Pass
 `-ResponseModel <installed-model>` to the installer to select another local model.
 Built-in request parsing handles supported shopping phrases when Ollama is unavailable.
 
-## How the assistant works (0.9.0)
+## How the assistant works (0.9.1)
 
 Each shopper message runs as a LangGraph loop in `specialist_agent/assistant.py`. The local
 model (Ollama, `qwen3.5:9b` by default, or `SPECIALIST_MODEL`) decides every step by calling
@@ -52,8 +52,14 @@ roles, each with its own trace entries:
   rewritten, never sent half written. Cards show only products the reply names: two words
   no other product title has, or two title words in a row with one of them unique ("Dell
   G15", "Lenovo LOQ"); shared words such as "MSI", "i5" or "Lightning" name nothing. Cards
-  are never stale and never the phone or product an accessory is for. The model can read the
-  cart but not change it, and is told not to offer to.
+  are never stale and never the phone or product an accessory is for.
+- **Cart.** `read_cart()`, and `add_to_cart(products, quantity)` / `remove_from_cart(products)`
+  only when the shopper asks ("add the one you suggested": the last answer's products are in
+  the context). The extension makes the change in a Tunisianet tab the way the store's own
+  buttons do (the product page's add-to-cart form, the cart page's remove link), reports each
+  product as done or why not (for example out of stock), and reads the cart again; the reply
+  names what changed and the new total. Offers to add or to check out that nobody asked for
+  are removed from replies.
 
 For speed, the system prompt and the tool list are the same on every model call, so Ollama
 reuses their cached prefix across messages. What changes per message (earlier chat, products
@@ -95,9 +101,12 @@ Trace tab lists turns only, and the cart is read when its tab opens, when the st
 announces a change, after a turn that may have changed it and on Refresh, never on a timer. A chat idle for two hours stays readable but the next message
 starts fresh. While a turn runs, its steps appear in plain words from the turn's events and
 fold into "Worked for 24 s, 7 steps" when it ends. `chat-format.js` renders bold, lists, line
-breaks and store links by building DOM nodes (never `innerHTML`); a product named in bold
-links to its page when exactly one card's title holds every word of the name; product cards show the
+breaks and store links by building DOM nodes (never `innerHTML`); product cards show the
 store photo, price and stock, with the page evidence under one "Sources (n)" line.
+Every product name in a reply links to its page: a run of words from one card's title that
+holds a word no other card has ("MSI Thin GF63", "Dell G15"); words all cards share name
+nothing. The photo, price and stock of a product go right under the line that first names
+it, and only products the reply does not name keep a card.
 
 The reply is complete (it passed the answer gate) before it shows, and `typewriter.js`
 then reveals it as if typed: quick for short replies, never more than about two seconds,

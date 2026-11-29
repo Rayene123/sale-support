@@ -1,4 +1,4 @@
-import { STORE, CART, CHECKOUT, catalogUrl, catalogPatterns, captureInPage } from "./retailer.js";
+import { STORE, CART, CHECKOUT, catalogUrl, catalogPatterns, captureInPage, cartChangeInPage } from "./retailer.js";
 import { checkoutInPage } from "./checkout.js";
 
 const HOST = "com.specialist.langgraph";
@@ -221,10 +221,45 @@ function processCart(checkout, prior, review) {
   return cartWork;
 }
 
-// The assistant may ask for the cart at any step of a turn.
+// Add or remove what the assistant asked for, in a Tunisianet tab, then read
+// the cart so the assistant reports what it holds now.
+async function changeCart(items) {
+  const wanted = (items || []).filter(item => catalogUrl(item?.url) === item?.url).slice(0, 5);
+  const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  const tabs = await chrome.tabs.query({ url: STORE_TABS });
+  let tab = tabs.find(candidate => candidate.id === active?.id && candidate.status === "complete") || tabs.find(candidate => candidate.status === "complete");
+  let temporaryId;
+  try {
+    if (!tab) {
+      temporaryId = (await chrome.tabs.create({ url: CART, active: false })).id;
+      tab = await waitForTab(temporaryId);
+    }
+    if (!tab) throw new Error("no store tab");
+    const [execution] = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: cartChangeInPage,
+      args: [wanted, catalogPatterns],
+    });
+    return execution?.result || [];
+  } catch {
+    return wanted.map(item => ({ id: String(item.id), ok: false, error: "the browser could not reach Tunisianet" }));
+  } finally {
+    if (temporaryId !== undefined) await chrome.tabs.remove(temporaryId).catch(() => {});
+  }
+}
+
+// The assistant may ask for the cart, or to change it, at any step of a turn.
 async function settleCart(turn) {
-  for (let reads = 0; turn.pending === "cart" && reads < 4; reads += 1) {
+  for (let reads = 0; ["cart", "cart_change"].includes(turn.pending) && reads < 6; reads += 1) {
     const started = performance.now();
+    if (turn.pending === "cart_change") {
+      const changes = await changeCart(turn.cart_change?.items);
+      const cart = await capture(CART, "cart", false, true);
+      turn = await api("/v1/turns/" + turn.turn_id + "/resume", {
+        body: { kind: "cart_change", html: cart.html ?? null, changes, duration_ms: Math.min(60000, Math.round(performance.now() - started)) },
+      });
+      continue;
+    }
     const cart = await capture(CART, "cart");
     turn = await api("/v1/turns/" + turn.turn_id + "/resume", {
       body: { kind: "cart", html: cart.html ?? null, duration_ms: Math.round(performance.now() - started) },

@@ -574,7 +574,7 @@ def test_the_plan_is_a_field_of_each_research_tool_and_not_a_tool_of_its_own():
     fields = {t["function"]["name"]: t["function"]["parameters"]["properties"] for t in TOOLS}
     assert "plan" not in fields
     assert {name for name, props in fields.items() if "plan" in props} == {
-        "search_products", "open_category", "open_product", "read_cart"
+        "search_products", "open_category", "open_product", "read_cart", "add_to_cart", "remove_from_cart"
     }
     assert all("plan" not in t["function"]["parameters"]["required"] for t in TOOLS)
 
@@ -740,10 +740,58 @@ def test_a_budget_search_keeps_reading_until_in_budget_products_show_up():
     assert [r["id"] for r in tool_results(model.seen[1][0])[-1]["results"]] == ["901"]
 
 
-def test_the_model_is_told_it_cannot_add_to_the_cart():
+def test_the_model_changes_the_cart_only_when_asked_and_never_checks_out():
     from specialist_agent.assistant import SYSTEM
 
-    assert "you cannot add products, change the cart or check out, so never offer to" in SYSTEM
+    assert "Use them only when the shopper asks you to change the cart, never on your own and never as an offer" in SYSTEM
+    assert "You cannot check out or pay" in SYSTEM
+
+
+def _add_flow(changes, cart_page):
+    """Turn 1 finds and recommends a laptop; turn 2 asks to add it to the cart."""
+    url = f"{BASE_URL}/recherche?s=pc+portable"
+    model = Script(
+        [call("search_products", query="pc portable")],
+        [call("answer", message="The Lenovo IdeaPad Slim 5 is listed at 2 899 DT.", picks=[{"part": 1, "product_ids": ["901"]}])],
+        lambda messages: [call("add_to_cart", products=["901"])] if "901: PC Portable Lenovo" in messages[1]["content"] else "?",
+        lambda messages: [call("answer", message=json.dumps(tool_results(messages)[-1]))],
+    )
+    with open_bridge(":memory:", agent=model) as bridge:
+        first = drive(bridge, start(bridge, "find me a laptop"), {url: listing_page([c for c, _ in LAPTOPS], slider=False)}, [])
+        turn = bridge.dispatch("POST", "/v1/turn", {"message": "add the one you suggested to my cart", "prior_turn_id": first["turn_id"]})[1]
+        asked = turn
+        turn = resume(bridge, turn, "cart_change", html=cart_page, changes=changes)
+        events = [e["name"] for e in bridge.conversation.trace(turn["turn_id"])["timeline"]]
+    return asked, turn, events
+
+
+def test_add_the_suggested_product_to_the_cart_and_confirm_the_new_total():
+    page = cart_html("PC Portable Lenovo IdeaPad Slim 5", LAPTOPS[0][1], "2 899,000 DT")
+    asked, turn, events = _add_flow([{"id": "901", "ok": True}], page)
+    # The browser is asked for exactly the product page and quantity, nothing else.
+    assert asked["pending"] == "cart_change"
+    assert asked["cart_change"] == {"items": [{"action": "add", "id": "901", "url": LAPTOPS[0][1], "quantity": 1}]}
+    result = json.loads(turn["reply"])
+    assert result["changes"] == [{"id": "901", "title": "PC Portable Lenovo IdeaPad Slim 5 i7 13è Gén 16Go 512Go SSD", "added": True}]
+    assert result["cart_now"]["items"][0]["name"] == "PC Portable Lenovo IdeaPad Slim 5"
+    assert "cart_changed" in events
+
+
+def test_a_product_that_cannot_be_added_is_reported_plainly():
+    page = cart_html("Smartphone Lesia Young 1", PHONE, "176,500 DT")
+    _, turn, _ = _add_flow([{"id": "901", "ok": False, "error": "out of stock"}], page)
+    result = json.loads(turn["reply"])
+    assert result["changes"][0]["added"] is False and result["changes"][0]["problem"] == "out of stock"
+
+
+def test_a_cart_change_for_an_unknown_product_is_refused_without_touching_the_cart():
+    model = Script(
+        [call("add_to_cart", products=["123456"])],
+        lambda messages: [call("answer", message=tool_results(messages)[-1]["error"])],
+    )
+    with open_bridge(":memory:", agent=model) as bridge:
+        turn = start(bridge, "add product 123456 to my cart")
+    assert turn["reply"].startswith("Unknown product ids: 123456")
 
 
 def test_a_finished_answer_written_as_text_is_not_sent_back():
@@ -1020,3 +1068,13 @@ def test_a_search_sent_with_only_its_plan_is_answered_and_the_searches_follow():
     assert "Now call the research tools" in model.seen[1][0][-1]["content"]
     assert [p["need"] for p in trace["plan"]["parts"]] == ["laptop"]
     assert answer["reply"].startswith("The Lenovo")
+
+
+def test_cart_offers_are_removed_but_reports_of_a_cart_change_stay():
+    from specialist_agent.assistant import Assistant, _without_cart_offers
+
+    assert _without_cart_offers("Le MSI est complet. Souhaitez-vous ajouter l'un de ces PC portables au panier ?") == "Le MSI est complet."
+    assert _without_cart_offers("Want me to add it to your cart? The total is 10 DT.") == "The total is 10 DT."
+    report = "I added the MSI to your cart. I could not add the Dell to your cart: it is out of stock."
+    assert _without_cart_offers(report) == report
+    assert Assistant._strip_ids("I added the MSI (product id: 818) to your cart.", ["818"]) == "I added the MSI to your cart."

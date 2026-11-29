@@ -61,9 +61,18 @@ class TurnRequest(Contract):
     prior_turn_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
 
 
+class CartChange(Contract):
+    """What the browser did with one cart change the assistant asked for."""
+
+    id: str = Field(pattern=r"^[1-9][0-9]{0,9}$")
+    ok: bool
+    error: str | None = Field(default=None, max_length=200)
+
+
 class TurnResult(Contract):
-    kind: Literal["case", "cart"]
+    kind: Literal["case", "cart", "cart_change"]
     html: str | None = Field(default=None, max_length=500_000)
+    changes: list[CartChange] | None = Field(default=None, max_length=10)
     duration_ms: int | None = Field(default=None, ge=0, le=60000)
     case_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
 

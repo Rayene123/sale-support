@@ -172,11 +172,44 @@ CART = f"""<section class="cart-grid"><div class="cart-overview js-cart"><ul cla
 <div class="cart-total"><span class="value">183,500 DT</span></div></div></section>"""
 
 
+def _cart_with(added):
+    """The sample cart after the assistant added products: the phone plus each one."""
+    lines, total = [], 176.5
+    for ident in added:
+        found = next(((title, price, folder) for _, _, folder, (i, title, price, _, _) in _items() if str(i) == ident), None)
+        if not found:
+            continue
+        title, price, folder = found
+        url = f"{BASE_URL}/{folder}/{ident}-sample.html"
+        lines.append(
+            f'<li class="cart-item"><div class="product-line-info"><a class="label" href="{url}">{escape(title)}</a></div>'
+            f'<div class="product-line-info product-price"><div class="current-price"><span class="price">{price}</span></div></div>'
+            f'<div class="product-line-actions"><input class="js-cart-line-product-quantity" value="1"><span class="product-price"><strong>{price}</strong></span></div></li>'
+        )
+        total += _number(price)
+    money = lambda value: f"{value:,.3f}".replace(",", " ").replace(".", ",") + " DT"
+    return (
+        CART.replace("</li></ul>", "</li>" + "".join(lines) + "</ul>")
+        .replace("<span class=\"value\">176,500 DT</span>", f"<span class=\"value\">{money(total)}</span>", 1)
+        .replace("183,500 DT", money(total + 7))
+    )
+
+
+ADDED = []
+
+
 def run(bridge, message, prior=None, quiet=False):
     from .contracts import PageObservation
 
     status, turn = bridge.dispatch("POST", "/v1/turn", {"message": message, "prior_turn_id": prior})
     while turn.get("pending"):
+        if turn["pending"] == "cart_change":
+            # The sample store adds every product it sells.
+            items = turn["cart_change"]["items"]
+            ADDED[:] = [item["id"] for item in items if item["action"] == "add"]
+            payload = {"kind": "cart_change", "html": _cart_with(ADDED), "changes": [{"id": item["id"], "ok": True} for item in items]}
+            status, turn = bridge.dispatch("POST", f"/v1/turns/{turn['turn_id']}/resume", payload)
+            continue
         if turn["pending"] == "cart":
             payload = {"kind": "cart", "html": CART}
         else:
@@ -275,6 +308,16 @@ SCENARIOS = [
         ],
     },
     {
+        "message": "add the one you recommended first to my cart",
+        "language": "en",
+        "follow_of": 1,
+        "plan": False,
+        "checks": lambda turn, reads: [
+            ("added one laptop from the first answer", len(ADDED) == 1 and _between(ADDED, 2550, 3000)),
+            ("names the cart total", bool(re.search(r"\d[\d ]*[.,]\d{3}|\d{3,}", turn["reply"])) and "total" in turn["reply"].lower()),
+        ],
+    },
+    {
         "message": "what's in my cart?",
         "language": "en",
         "plan": False,
@@ -320,6 +363,7 @@ def main():
 
     passed = total = 0
     timings = []
+    turns = {}
     for round_number in range(1, args.repeat + 1):
         with open_bridge(":memory:", agent=agent) as bridge:
             prior = None
@@ -336,10 +380,13 @@ def main():
                     return original(observation)
 
                 bridge.coordinator.observe = watch
-                turn = run(bridge, scenario["message"], prior if scenario.get("follow") else None)
+                ADDED.clear()
+                previous = turns.get(scenario["follow_of"]) if scenario.get("follow_of") else prior if scenario.get("follow") else None
+                turn = run(bridge, scenario["message"], previous)
                 bridge.coordinator.observe = original
                 seconds = monotonic() - started
                 prior = turn["turn_id"]
+                turns[number] = prior
                 trace = bridge.conversation.trace(prior) if hasattr(bridge.conversation, "owns") else {}
                 for event in trace.get("timeline", []):
                     if event["name"] in {"model_planned", "model_chose", "model_answered", "answer_check_failed", "model_cut_off", "listing_reported", "anchor_read_first", "model_unavailable", "tool_refused", "replied"}:

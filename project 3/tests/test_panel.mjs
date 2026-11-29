@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { dinars, fieldLabel, productLink, renderReply, stepText, turnSteps } from "../chrome-extension/chat-format.js";
+import { dinars, fieldLabel, findNames, nameIndex, renderReply, stepText, turnSteps } from "../chrome-extension/chat-format.js";
 import { MAX_RUNS, TurnFlow } from "../chrome-extension/turn-flow.js";
 import { revealedAt } from "../chrome-extension/typewriter.js";
 
@@ -235,20 +235,39 @@ test("the typing effect is quick for short replies and never long for long ones"
   assert.ok(revealedAt(1000, 4000) < 4000);
 });
 
-test("a product named in bold links to its page when exactly one card fits", () => {
+test("every product name links to its page and its photo goes under the line that first names it", () => {
   const cards = [
-    { title: "PC Portable Gamer MSI Thin GF63 i5 12è Gén 16Go RTX 3050", url: "https://www.tunisianet.com.tn/pc-portable-gamer/818-msi.html" },
-    { title: "PC Portable Gamer MSI Katana 15 i7 13è Gén 32Go RTX 4070", url: "https://www.tunisianet.com.tn/pc-portable-gamer/813-msi.html" },
+    { title: "PC Portable Gamer MSI Thin GF63 i5 12è Gén 16Go RTX 3050", url: "https://www.tunisianet.com.tn/pc-portable-gamer/818-msi.html", image: "https://www.tunisianet.com.tn/818.jpg" },
+    { title: "PC Portable Gamer Dell G15 i5 13è Gén 16Go RTX 3050", url: "https://www.tunisianet.com.tn/pc-portable-gamer/817-dell.html" },
     { title: "Écran Gamer Xiaomi G27i", url: "https://evil.example/x.html" },
   ];
-  assert.equal(productLink("MSI Thin GF63", cards), cards[0].url);
-  assert.equal(productLink("msi katana 15", cards), cards[1].url);
-  // A name two cards share, or a card off the store, links nowhere.
-  assert.equal(productLink("MSI", cards), null);
-  assert.equal(productLink("Xiaomi G27i", cards), null);
-  const reply = renderReply(doc, "Take the **MSI Thin GF63** or the **MSI**.", cards);
+  const index = nameIndex(cards);
+  // Bold or plain, with words around: the name is the run of the card's own title words.
+  const text = "Take the MSI Thin GF63 at 2 799 DT, or the Dell G15 at 3 199 DT.";
+  const spans = findNames(text, index).map(span => [text.slice(span.start, span.end), span.card]);
+  assert.deepEqual(spans, [["MSI Thin GF63", 0], ["Dell G15", 1]]);
+  // Words every card shares ("PC Portable Gamer", "RTX 3050") name nothing; nor does a card off the store.
+  assert.deepEqual(findNames("A PC Portable Gamer with an RTX 3050, or the Xiaomi G27i", index), []);
+
+  const reply = renderReply(doc, [
+    "1. **MSI Thin GF63** - 2 799 DT",
+    "2. Dell G15 - 3 199 DT",
+    "",
+    "The MSI Thin GF63 is the lighter one.",
+  ].join("\n"), cards, { productBlock: card => {
+    const block = doc.createElement("div");
+    block.className = "photo";
+    block.append(card.title);
+    return block;
+  } });
   const links = elements(reply).filter(node => node.tagName === "A");
-  assert.equal(links.length, 1);
-  assert.equal(links[0].attributes.href, cards[0].url);
-  assert.equal(links[0].textContent, "MSI Thin GF63");
+  assert.deepEqual(links.map(link => [link.textContent, link.attributes.href]), [
+    ["MSI Thin GF63", cards[0].url], ["Dell G15", cards[1].url], ["MSI Thin GF63", cards[0].url],
+  ]);
+  // One photo per product, inside the list item that first names it.
+  const [list] = reply.childNodes;
+  const photos = elements(reply).filter(node => node.className === "photo");
+  assert.equal(photos.length, 2);
+  assert.ok(list.childNodes[0].childNodes.includes(photos[0]) && list.childNodes[1].childNodes.includes(photos[1]));
+  assert.deepEqual(reply.shownCards, [0, 1]);
 });
