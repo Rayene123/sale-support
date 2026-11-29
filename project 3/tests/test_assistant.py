@@ -1078,3 +1078,23 @@ def test_cart_offers_are_removed_but_reports_of_a_cart_change_stay():
     report = "I added the MSI to your cart. I could not add the Dell to your cart: it is out of stock."
     assert _without_cart_offers(report) == report
     assert Assistant._strip_ids("I added the MSI (product id: 818) to your cart.", ["818"]) == "I added the MSI to your cart."
+
+
+def test_the_trace_records_tool_arguments_times_and_what_each_checkpoint_changed():
+    url = f"{BASE_URL}/recherche?s=pc+portable"
+    model = Script(
+        [call("search_products", query="pc portable", require=["16 Go"], plan={"language": "en", "parts": [{"need": "laptop"}]})],
+        [call("answer", message="The Lenovo IdeaPad Slim 5 is listed at 2 899 DT.")],
+    )
+    with open_bridge(":memory:", agent=model) as bridge:
+        answer = drive(bridge, start(bridge, "a laptop"), {url: listing_page([c for c, _ in LAPTOPS], slider=False)}, [])
+        trace = bridge.conversation.trace(answer["turn_id"])
+    events = {e["name"]: e for e in trace["timeline"]}
+    assert events["model_chose"]["detail"]["calls"] == [{"name": "search_products", "arguments": {"query": "pc portable", "require": ["16 Go"]}}]
+    assert events["tool"]["detail"]["call"]["arguments"]["query"] == "pc portable"
+    assert events["model_planned"]["detail"]["plan"]["parts"] == [{"need": "laptop", "must": []}]
+    assert all("at" in e for e in trace["timeline"])
+    changes = [note for step in trace["steps"] for note in step["changes"]]
+    assert any(note.startswith("plan saved: laptop") for note in changes)
+    assert any(note.startswith("3 products seen") for note in changes)
+    assert trace["steps"][-1]["event_count"] == len(trace["timeline"])

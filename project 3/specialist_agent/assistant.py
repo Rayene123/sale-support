@@ -270,17 +270,27 @@ class AgentState(TypedDict, total=False):
     handoff: str | None
 
 
-def _event(state, name, reason, started=None):
-    return [
-        *state.get("events", []),
-        {
-            "name": name,
-            "reason": reason[:300],
-            "duration_ms": round((perf_counter() - started) * 1000)
-            if started is not None
-            else None,
-        },
-    ]
+def _event(state, name, reason, started=None, detail=None):
+    """One trace entry. `at` is when it ended, in ms since the turn began;
+    `detail` carries data for the technical view (tool arguments, tokens)."""
+    event = {
+        "name": name,
+        "reason": reason[:300],
+        "duration_ms": round((perf_counter() - started) * 1000)
+        if started is not None
+        else None,
+    }
+    if state.get("started_at"):
+        event["at"] = round((time() - state["started_at"]) * 1000)
+    if detail:
+        event["detail"] = detail
+    return [*state.get("events", []), event]
+
+
+def _shown_args(arguments) -> dict:
+    """A tool call's arguments as the trace keeps them: short, plan apart."""
+    text = json.dumps({k: v for k, v in (arguments or {}).items() if k != "plan"}, ensure_ascii=False, default=str)
+    return json.loads(text) if len(text) <= 600 else {"arguments": text[:600] + "…"}
 
 
 def _dt(millimes: int | None) -> str | None:
@@ -863,7 +873,10 @@ class Assistant:
         return update | {
             "queue": calls,
             "messages": messages,
-            "events": _event(state, "model_chose", f"{names} ({self._timing()})", started),
+            "events": _event(
+                state, "model_chose", f"{names} ({self._timing()})", started,
+                self._usage() | {"calls": [{"name": c["name"], "arguments": _shown_args(c["arguments"])} for c in calls]},
+            ),
         }
 
     @staticmethod
@@ -910,6 +923,15 @@ class Assistant:
             return False
         return bool(_MONEY.search(text)) or len(text) > FINAL_TEXT_CHARS
 
+    def _usage(self) -> dict:
+        """Tokens and seconds of the last model step, when Ollama reported them."""
+        usage = getattr(self.model, "last_usage", None) or {}
+        if not usage.get("reply_tokens") and not usage.get("prompt_tokens"):
+            return {"seconds": round(self.model.last_seconds or 0, 2)} if getattr(self.model, "last_seconds", None) else {}
+        return {"tokens": {k: usage[k] for k in ("prompt_tokens", "reply_tokens", "prompt_s", "reply_s") if k in usage}} | (
+            {"model": usage["model"]} if usage.get("model") else {}
+        )
+
     def _timing(self) -> str:
         """Seconds for the last model step, split into prompt reading and writing."""
         text = f"{self.model.last_seconds or 0:.1f} s"
@@ -947,7 +969,7 @@ class Assistant:
             "planned": True,
             "locale": language,
             "plan_note": note,
-            "events": _event(state, "model_planned", f"{summary} ({self._timing()})", started),
+            "events": _event(state, "model_planned", f"{summary} ({self._timing()})", started, self._usage() | {"plan": plan}),
         }
 
     def _clean_plan(self, arguments) -> dict:
@@ -1038,7 +1060,10 @@ class Assistant:
                 "open_cart": bool(args.get("open_cart")),
                 "source": source,
             },
-            "events": _event(state, "model_answered", f"{sum(len(p['product_ids']) for p in picks)} products, {self._timing()}", started),
+            "events": _event(
+                state, "model_answered", f"{sum(len(p['product_ids']) for p in picks)} products, {self._timing()}", started,
+                self._usage() | {"picks": picks},
+            ),
         }
 
     @staticmethod
@@ -1123,7 +1148,7 @@ class Assistant:
                 "events": _event(state, "tool_repeated", name, started)
             }
         if name == "read_cart":
-            return base | {"pending": "cart", "job": {"tool": name, "args": args}, "events": _event(state, "tool", "read_cart", started)}
+            return base | {"pending": "cart", "job": {"tool": name, "args": args}, "events": _event(state, "tool", "read_cart", started, {"call": {"name": name, "arguments": {}}})}
         if name in {"add_to_cart", "remove_from_cart"}:
             items = self._cart_items(state, name, args)
             if isinstance(items, str):
@@ -1133,7 +1158,7 @@ class Assistant:
             return base | {
                 "pending": "cart_change",
                 "job": {"tool": name, "args": args, "items": items},
-                "events": _event(state, "tool", f"{name} {', '.join(item['id'] for item in items)}", started),
+                "events": _event(state, "tool", f"{name} {', '.join(item['id'] for item in items)}", started, {"call": {"name": name, "arguments": _shown_args(args)}}),
             }
         anchor = self._unread_anchor(state) if name in {"search_products", "open_category"} else None
         if anchor:
@@ -1237,7 +1262,10 @@ class Assistant:
             "child_case_id": case.case_id,
             "job": job,
             "reads": state.get("reads", 0) + 1,
-            "events": _event(state, "tool", f"{job['tool']} → {job['url'].removeprefix(BASE_URL)}", started),
+            "events": _event(
+                state, "tool", f"{job['tool']} → {job['url'].removeprefix(BASE_URL)}", started,
+                {"call": {"name": job["tool"], "arguments": _shown_args(job.get("args"))}, "url": job["url"]},
+            ),
         }
 
     def _target(self, state, name, args, query=None):
@@ -1913,7 +1941,7 @@ class Assistant:
             "turn_seen": [],
             "done_calls": [],
             "started_at": time(),
-            "events": [{"name": "turn_started", "reason": f"model {self.model.model}, build {BUILD}", "duration_ms": None}],
+            "events": [{"name": "turn_started", "reason": f"model {self.model.model}, build {BUILD}", "duration_ms": None, "at": 0}],
         } | carried
         state["context"] = self._context(state)
         result = self.graph.invoke(state, self.config(turn_id))

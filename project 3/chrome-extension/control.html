@@ -7,7 +7,7 @@
   <link rel="stylesheet" href="control.css">
 </head>
 <body>
-  <header class="bar">
+  <header class="topbar">
     <h1>CONTROL ROOM</h1>
     <label class="picker">Turn <select id="turn-picker" aria-label="Choose a turn"></select></label>
     <span id="live-badge" class="live" hidden>● LIVE</span>
@@ -33,14 +33,43 @@
       <ol id="log" class="log"></ol>
     </section>
 
-    <section id="technical-view" aria-label="Technical view" hidden>
-      <h2>Steps</h2>
-      <ol id="timeline" class="timeline"></ol>
-      <h2>LangGraph</h2>
-      <div id="topology"></div>
-      <label for="graph-step" class="inline"><span>Checkpoint</span><span id="step-count" class="count"></span></label>
-      <input type="range" id="graph-step" min="0" max="0" value="0">
-      <p id="step-detail"></p>
+    <section id="technical-view" class="dash" aria-label="Technical view" hidden>
+      <div class="dash-toolbar">
+        <div class="segmented" role="group" aria-label="View">
+          <button type="button" data-dash="flow" aria-pressed="true">Flow and timeline</button>
+          <button type="button" data-dash="tree" aria-pressed="false">Decision tree</button>
+        </div>
+        <div class="transport">
+          <button type="button" id="dash-play" class="ghost" aria-label="Play the checkpoints">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path class="play-icon" d="M8 5v14l11-7z"/></svg>
+          </button>
+          <button type="button" id="dash-speed" class="ghost speed" aria-label="Replay speed">1×</button>
+          <input type="range" id="dash-scrub" min="0" max="0" value="0" aria-label="Checkpoint">
+          <span id="dash-pos" class="num">0 / 0</span>
+        </div>
+        <span class="spacer"></span>
+        <span id="dash-note" class="muted"></span>
+        <button type="button" id="dash-export" class="ghost">Export JSON</button>
+      </div>
+      <div class="dash-body">
+        <div class="dash-main">
+          <div id="dash-flow-panel">
+            <p class="eyebrow">LangGraph · checkpoints from SqliteSaver</p>
+            <svg id="dash-flow" role="img" aria-label="The agent's graph, with how often each edge was taken"></svg>
+            <div class="legend-row"><span><i class="swatch model"></i>Model</span><span><i class="swatch browser"></i>Browser pages</span><span><i class="swatch tools"></i>Tools</span><span><i class="swatch failed"></i>Answer sent back</span><span><i class="swatch overlap"></i>Pages loading while the model works</span></div>
+            <p class="eyebrow">Timeline</p>
+            <div class="timeline-wrap">
+              <svg id="dash-timeline" role="img" aria-label="Every step on a time axis"></svg>
+              <div id="dash-tip" class="tip" hidden></div>
+            </div>
+          </div>
+          <div id="dash-tree-panel" hidden>
+            <p class="eyebrow">Request → parts → searches → products considered</p>
+            <svg id="dash-tree" role="img" aria-label="How the agent narrowed the request down to its picks"></svg>
+          </div>
+        </div>
+        <aside id="dash-inspector" class="inspector" aria-live="polite"></aside>
+      </div>
     </section>
     <p id="error" class="error" role="alert" hidden></p>
   </main>

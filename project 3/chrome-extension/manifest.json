@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "The Specialist",
   "description": "A local AI shopping assistant for Tunisianet: a local model searches, opens and compares products, reads your cart and answers from the pages it read.",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArMYGt+3USC6hOdk25jxy3LywzH74CA6t7XMMPeV/96tmutI3944ZZUhR0e8sxha4dot8koUzpZRdlk0mRMJHTOkf7+9eRYnXQyTSRv+FsHAygYX4ER9+D7KcRpQM5gzY0BG5fuKfJ44hwQT64AyQVbk9WrrYvui/spIvKdHisMXqbKpOTuy/euRGZs4uEDDjQvO4rd03FTWarZySJ0uNhW6HL3bMJkSwwkfbESokURhcmlUFNGLEzc2BgnTj5QE45Ql7e9XHaO+b4q6ryProiFk2qACrmgd5ZkJC3dOKJXapNL3FnQGUibZztnPF2xlhF8ILJr68cZ5jLGSwJkTRnwIDAQAB",
   "minimum_chrome_version": "116",
   "permissions": [

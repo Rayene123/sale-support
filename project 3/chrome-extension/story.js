@@ -30,7 +30,7 @@ function rows(list, limit) {
  */
 export function storyFromTrace(trace, turn = null) {
   const events = trace?.timeline || [];
-  const listings = (trace?.tools || []).filter(tool => tool.result && (tool.result.results || tool.result.closest));
+  const listings = (trace?.tools || []).filter(tool => tool.result && (tool.result.results || tool.result.matches || tool.result.closest));
   const parts = ((trace?.plan || {}).parts || []).map(part => ({ need: part.need, done: false, missing: false }));
   const beats = [];
   let listing = 0;
@@ -64,8 +64,9 @@ export function storyFromTrace(trace, turn = null) {
         break;
       case "listing_reported": {
         const result = listings[listing++]?.result || {};
-        const kept = rows(result.results, 8);
-        funnel.matched += (result.results || []).length;
+        const all = [...(result.results || []), ...(result.matches || [])];
+        const kept = rows(all, 8);
+        funnel.matched += all.length;
         beats.push({ station: "basket", kind: "collect", label: reason, items: kept, bounced: rows(result.closest, 4).filter(row => row.misses.length) });
         break;
       }

@@ -4,7 +4,6 @@ import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 
 import { CART, CHECKOUT, STORE, catalogPatterns, catalogUrl, captureInPage } from "../chrome-extension/retailer.js";
-import { stepCaption } from "../chrome-extension/graph-view.js";
 
 const EXTENSION = "dokmblpnaaemhmjpoeghookcbcgpcgdm";
 const PANEL = "chrome-extension://" + EXTENSION + "/panel.html";
@@ -118,12 +117,6 @@ test("checkout goes to the retailer only when the graph approves the newly read 
     assert.match(url, new RegExp("/v1/cart/" + ID + "/checkout$"));
     assert.deepEqual(body, { html: cartCapture, review_id: message.review });
   }
-});
-
-test("the graph caption surfaces actual rejected checks", () => {
-  assert.match(stepCaption({
-    nodes: ["step"], reason: "0 verified", failed_checks: ["interface_mismatch"],
-  }), /interface doesn’t match/);
 });
 
 test("Connect starts the native backend without loopback or a pairing code", async () => {

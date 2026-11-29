@@ -1,7 +1,5 @@
 import { dinars, fieldLabel, renderReply, storeLink, turnSteps, workLine } from "./chat-format.js";
 import { marksInPage, productId, readTilesInPage, tileMarks } from "./page-marks.js";
-import { spriteSvg } from "./pixel-art.js";
-import { applySkin, knownSkin, nextSkin } from "./skin.js";
 import { TurnFlow } from "./turn-flow.js";
 import { typeOut } from "./typewriter.js";
 
@@ -823,7 +821,7 @@ $("agent-continue").addEventListener("click", async () => {
 });
 $("agent-close").addEventListener("click", () => { $("agent").hidden = true; });
 
-// ---- control room, page marks and skin -------------------------------------------------
+// ---- control room and page marks -------------------------------------------------
 
 function openControlRoom(turnId) {
   const target = turnId || flow.turnId || flow.lastTurn || flow.runs[0]?.id || "";
@@ -888,12 +886,6 @@ chrome.tabs.onUpdated?.addListener((tabId, change) => {
   }
 });
 
-let skin = "modern";
-
-$("skin-toggle").addEventListener("click", async () => {
-  skin = applySkin(document.body, $("skin-toggle"), nextSkin(skin));
-  await chrome.storage.local.set({ skin });
-});
 
 // ---- start ---------------------------------------------------------------------------
 
@@ -903,11 +895,7 @@ document.addEventListener("visibilitychange", () => {
 
 async function bootstrap() {
   void loadProfile();
-  const saved = await chrome.storage.local.get(["chatMessages", "lastTurnAt", "skin"]);
-  skin = applySkin(document.body, $("skin-toggle"), knownSkin(saved.skin));
-  // The pixel skin's shopkeeper (two frames, walking while it works) and bag.
-  $("avatar").append(spriteSvg(document, "robot", "frame-a"), spriteSvg(document, "robotStep", "frame-b"));
-  $("cart-pill").prepend(spriteSvg(document, "bag", "bag-icon"));
+  const saved = await chrome.storage.local.get(["chatMessages", "lastTurnAt"]);
   await flow.load();
   messages = saved.chatMessages || [];
   if (messages.length && (!saved.lastTurnAt || Date.now() - saved.lastTurnAt > STALE_CHAT_MS)) {

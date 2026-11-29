@@ -1,6 +1,6 @@
 // Pixel sprites drawn as code: each sprite is a grid of characters, each
 // character a colour from the palette ("." is transparent). Used by the
-// side panel's pixel skin (as SVG) and by the control room (on a canvas).
+// control room's shop map, drawn on a canvas.
 
 export const PALETTE = {
   k: "#1b1b2f", // outline
@@ -139,30 +139,4 @@ export function drawSprite(ctx, sprite, x, y, scale = 1, flip = false) {
       ctx.fillRect(x + column * scale, y + j * scale, scale, scale);
     });
   });
-}
-
-/** The same sprite as an SVG element (crisp at any size), built from rects. */
-export function spriteSvg(doc, sprite, className = "") {
-  const rows = SPRITES[sprite] || sprite;
-  const ns = "http://www.w3.org/2000/svg";
-  const svg = doc.createElementNS(ns, "svg");
-  svg.setAttribute("viewBox", `0 0 ${rows[0].length} ${rows.length}`);
-  svg.setAttribute("shape-rendering", "crispEdges");
-  svg.setAttribute("aria-hidden", "true");
-  // Each cell is a filled square: no outline from the page's icon style.
-  svg.setAttribute("style", "stroke:none");
-  if (className) svg.setAttribute("class", className);
-  rows.forEach((row, j) => {
-    [...row].forEach((cell, i) => {
-      if (!PALETTE[cell]) return;
-      const rect = doc.createElementNS(ns, "rect");
-      rect.setAttribute("x", i);
-      rect.setAttribute("y", j);
-      rect.setAttribute("width", 1);
-      rect.setAttribute("height", 1);
-      rect.setAttribute("fill", PALETTE[cell]);
-      svg.append(rect);
-    });
-  });
-  return svg;
 }

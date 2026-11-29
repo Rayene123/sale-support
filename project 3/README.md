@@ -18,7 +18,7 @@ The default local model is `qwen3.5:9b`. Start Ollama to use it. Pass
 `-ResponseModel <installed-model>` to the installer to select another local model.
 Built-in request parsing handles supported shopping phrases when Ollama is unavailable.
 
-## How the assistant works (0.10.0)
+## How the assistant works (0.10.1)
 
 Each shopper message runs as a LangGraph loop in `specialist_agent/assistant.py`. The local
 model (Ollama, `qwen3.5:9b` by default, or `SPECIALIST_MODEL`) decides every step by calling
@@ -92,7 +92,7 @@ a tool call the model wrote, the step is asked once more.
 
 ## The panel
 
-The side panel is one conversation stream, like a chat app: the reply is plain text on the page, the shopper's message a subtle bubble, and there are no tabs or boxes. The header has the status dot, a live cart pill ("3 · 5 420 DT") that opens a small cart popover with **Buy it for me**, a new-chat button, the **Control room** button and the pixel-look toggle. `turn-flow.js` runs one chat turn at a
+The side panel is one conversation stream, like a chat app: the reply is plain text on the page, the shopper's message a subtle bubble, and there are no tabs or boxes. The header has the status dot, a live cart pill ("3 · 5 420 DT") that opens a small cart popover with **Buy it for me**, a new-chat button and the **Control room** button. `turn-flow.js` runs one chat turn at a
 time: the message shows at once, Send is replaced by Stop, and the turn pauses whenever the
 backend needs a page read. Stop cancels the whole turn on the backend
 (`POST /v1/turns/<id>/cancel`); after the panel reopens, a turn is resumed only if
@@ -147,13 +147,31 @@ each planned part when the reply goes out, and the robot scratches its head when
 gate sends a reply back. Every beat is a recorded event (`story.js`), never an invented one;
 while a turn runs, new events are read every 1.5 s. Under the map: a 4× replay, the funnel
 (searched → matched → read → picked) and the time split (model time against pages and tools).
-"Technical view" shows the step list and the LangGraph graph with its checkpoints. Sprites are
-drawn as code (`pixel-art.js`): no images or fonts are downloaded.
+Sprites are drawn as code (`pixel-art.js`): no images or fonts are downloaded.
 
-**Pixel look.** The header toggle switches the same panel to a pixel skin (dialogue boxes, a
-robot shopkeeper that walks while the agent works, products as item slots, the cart as an
-inventory bag). The modern look is the default; the choice is kept in `chrome.storage`, and
-reduced motion is respected.
+**Technical view** (in the control room) is a flat dashboard in the style of a profiler,
+built from the turn's trace (`dashboard.js` for the data, `dash-view.js` for the drawing):
+
+- the LangGraph loop (Think, Act, Read page, Finish) with curved edges; each edge's thickness
+  and count show how often the run took it, each node its total time, tinted warmer the more
+  time it took;
+- a timeline with lanes for Model, Browser pages, Tools and Answer check, every step a bar
+  as long as it took (a reply the gate sent back is red), hover for seconds and tokens, and
+  a band where pages loaded while the model worked;
+- an inspector: for a model step the exact tool calls and arguments with tokens and time,
+  for a search the query, pages, kept products and near misses with what each lacks, for a
+  product page its price, stock and specs, for the answer check why it sent the reply back,
+  and what the checkpoint changed in the LangGraph state;
+- a checkpoint scrubber over LangGraph's saved checkpoints with 1× and 4× replay: the graph's
+  dot, the timeline cursor and the inspector move together;
+- a decision tree: request → planned parts → searches → products considered, the rejected
+  greyed with what they lack and the picks highlighted with their evidence;
+- Export JSON of the turn.
+
+Each event now records when it ended (`at`, ms since the turn began) and a `detail`: tool
+calls with their arguments, and tokens per model step when Ollama reports them; each
+checkpoint records what it changed. Turns recorded before 0.10.1 still open, with times
+estimated from durations, and the view says so.
 
 ## Check the application
 
