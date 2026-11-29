@@ -42,22 +42,56 @@ export function storeLink(value) {
 const INLINE = /\*\*(.+?)\*\*|__(.+?)__|\[([^\]\n]{1,200})\]\((https?:\/\/[^\s)]+)\)|(https:\/\/www\.tunisianet\.com\.tn\/[^\s)<>"]+)/g;
 
 const fold = text => String(text ?? "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
-const words = text => fold(text).match(/[a-z0-9]+/g) || [];
+const WORD = /[\p{L}\p{N}]+/gu;
 
 /**
- * The store page of the one product whose title holds every word of `name`
- * ("MSI Thin GF63" in "PC Portable Gamer MSI Thin GF63 i5 ..."), or null when
- * no product or more than one fits.
+ * What the reply's product names are matched against: each card's title
+ * words, and the words no other card's title has.
  */
-export function productLink(name, products = []) {
-  const wanted = words(name);
-  if (!wanted.length) return null;
-  const fits = products.filter(product => {
-    const title = new Set(words(product?.title));
-    return wanted.every(word => title.has(word));
-  });
-  const links = [...new Set(fits.map(product => storeLink(product.url)).filter(Boolean))];
-  return links.length === 1 ? links[0] : null;
+export function nameIndex(products = []) {
+  const titles = products.map(product => new Set((fold(product?.title).match(WORD) || [])));
+  const counts = new Map();
+  for (const title of titles) for (const word of title) counts.set(word, (counts.get(word) || 0) + 1);
+  return products.map((product, index) => ({
+    index,
+    href: storeLink(product?.url || ""),
+    words: titles[index],
+    own: new Set([...titles[index]].filter(word => counts.get(word) === 1 && word.length > 1)),
+  }));
+}
+
+/**
+ * Where `text` names a product: runs of words that are all in one card's
+ * title, joined only by spaces or hyphens, holding at least one word no
+ * other card has, and two words or more unless that word mixes letters and
+ * digits ("G15", "GF63"). Returns non-overlapping spans, in order.
+ */
+export function findNames(text, index) {
+  const tokens = [...String(text).matchAll(WORD)].map(match => ({
+    start: match.index, end: match.index + match[0].length, word: fold(match[0]),
+  }));
+  const spans = [];
+  for (const card of index) {
+    if (!card.href) continue;
+    let i = 0;
+    while (i < tokens.length) {
+      if (!card.words.has(tokens[i].word)) {
+        i += 1;
+        continue;
+      }
+      let j = i;
+      while (j + 1 < tokens.length && card.words.has(tokens[j + 1].word) && /^[\s\-]{1,2}$/.test(text.slice(tokens[j].end, tokens[j + 1].start))) j += 1;
+      const run = tokens.slice(i, j + 1);
+      const own = run.filter(token => card.own.has(token.word));
+      const coded = own.some(token => /\p{L}/u.test(token.word) && /\p{N}/u.test(token.word));
+      if (own.length && (run.length >= 2 || coded)) spans.push({ start: run[0].start, end: run[run.length - 1].end, card: card.index, href: card.href });
+      i = j + 1;
+    }
+  }
+  spans.sort((a, b) => a.start - b.start || b.end - a.end);
+  const kept = [];
+  for (const span of spans) if (!kept.length || span.start >= kept[kept.length - 1].end) kept.push(span);
+  return kept;
 }
 
 function anchor(doc, href, child) {
@@ -69,18 +103,40 @@ function anchor(doc, href, child) {
   return link;
 }
 
-function inline(doc, text, products = []) {
+// Text with every product name in it as a link to that product's page; the
+// cards named for the first time are noted so their photo goes under the line.
+function named(doc, text, context) {
+  const fragment = doc.createDocumentFragment();
+  if (!context) {
+    fragment.append(doc.createTextNode(text));
+    return fragment;
+  }
+  let last = 0;
+  for (const span of findNames(text, context.index)) {
+    if (span.start > last) fragment.append(doc.createTextNode(text.slice(last, span.start)));
+    const link = anchor(doc, span.href, doc.createTextNode(text.slice(span.start, span.end)));
+    link.className = "product-name";
+    fragment.append(link);
+    if (!context.shown.has(span.card)) {
+      context.shown.add(span.card);
+      context.fresh.push(span.card);
+    }
+    last = span.end;
+  }
+  if (last < text.length) fragment.append(doc.createTextNode(text.slice(last)));
+  return fragment;
+}
+
+function inline(doc, text, context = null) {
   const fragment = doc.createDocumentFragment();
   let last = 0;
   for (const match of text.matchAll(INLINE)) {
-    if (match.index > last) fragment.append(doc.createTextNode(text.slice(last, match.index)));
+    if (match.index > last) fragment.append(named(doc, text.slice(last, match.index), context));
     const [whole, bold, boldAlt, label, href, bare] = match;
     if (bold !== undefined || boldAlt !== undefined) {
       const strong = doc.createElement("strong");
-      strong.append(doc.createTextNode(bold ?? boldAlt));
-      // A product named in bold links to its page when exactly one card fits.
-      const target = productLink(bold ?? boldAlt, products);
-      fragment.append(target ? anchor(doc, target, strong) : strong);
+      strong.append(named(doc, bold ?? boldAlt, context));
+      fragment.append(strong);
     } else {
       const target = storeLink(href ?? bare);
       if (target) {
@@ -92,15 +148,28 @@ function inline(doc, text, products = []) {
     }
     last = match.index + whole.length;
   }
-  if (last < text.length) fragment.append(doc.createTextNode(text.slice(last)));
+  if (last < text.length) fragment.append(named(doc, text.slice(last), context));
   return fragment;
 }
 
-/** Light Markdown (bold, lists, line breaks, store links) as DOM nodes. */
-export function renderReply(doc, text, products = []) {
+/**
+ * Light Markdown (bold, lists, line breaks, store links) as DOM nodes. With
+ * `products` (the reply's cards), every product name becomes a link to its
+ * page, and `productBlock(card)` (a photo, price and stock) goes under the
+ * line that first names it. `root.shownCards` lists the cards placed so.
+ */
+export function renderReply(doc, text, products = [], { productBlock = null } = {}) {
   const root = doc.createElement("div");
   root.className = "reply";
   root.setAttribute("dir", "auto");
+  const context = products.length ? { index: nameIndex(products), shown: new Set(), fresh: [] } : null;
+  // The photos of products first named in a block go right under that block.
+  const photos = () => {
+    if (!context || !productBlock) return [];
+    const blocks = context.fresh.map(index => productBlock(products[index])).filter(Boolean);
+    context.fresh = [];
+    return blocks;
+  };
   let list = null;
   let lines = [];
   const flush = () => {
@@ -108,9 +177,9 @@ export function renderReply(doc, text, products = []) {
     const paragraph = doc.createElement("p");
     lines.forEach((line, index) => {
       if (index) paragraph.append(doc.createElement("br"));
-      paragraph.append(inline(doc, line, products));
+      paragraph.append(inline(doc, line, context));
     });
-    root.append(paragraph);
+    root.append(paragraph, ...photos());
     lines = [];
   };
   for (const raw of String(text ?? "").replace(/\r/g, "").split("\n")) {
@@ -129,7 +198,8 @@ export function renderReply(doc, text, products = []) {
     flush();
     const ordered = bullet[1] !== undefined;
     const item = doc.createElement("li");
-    item.append(inline(doc, bullet[2], products));
+    item.append(inline(doc, bullet[2], context));
+    item.append(...photos());
     // An indented bullet under an item stays inside that item.
     const parent = /^\s{2,}/.test(raw) && list ? list.lastChild : null;
     if (parent) {
@@ -148,6 +218,7 @@ export function renderReply(doc, text, products = []) {
     list.append(item);
   }
   flush();
+  root.shownCards = context ? [...context.shown] : [];
   return root;
 }
 
@@ -169,6 +240,8 @@ export function stepText(event) {
   switch (event?.name) {
     case "tool": {
       if (reason === "read_cart") return "Reading your cart";
+      if (reason.startsWith("add_to_cart")) return "Adding to your cart";
+      if (reason.startsWith("remove_from_cart")) return "Removing from your cart";
       const [tool, path = ""] = reason.split(" → ");
       if (tool === "open_product") return "Opening a product page";
       return searchedFor(path.trim());
@@ -183,6 +256,7 @@ export function stepText(event) {
       return pages ? "Checked " + pages[1] + (pages[1] === "1" ? " result page" : " result pages") : "Checked the results";
     }
     case "cart_read": return "Read your cart";
+    case "cart_changed": return /failed/.test(reason) ? "Tried to change your cart" : "Updated your cart";
     case "answer_check_failed": return "Double-checked the answer";
     case "model_answered": return "Wrote the answer";
     case "page_failed": return "A page could not be read";
