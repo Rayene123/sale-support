@@ -18,7 +18,7 @@ The default local model is `qwen3.5:9b`. Start Ollama to use it. Pass
 `-ResponseModel <installed-model>` to the installer to select another local model.
 Built-in request parsing handles supported shopping phrases when Ollama is unavailable.
 
-## How the assistant works (0.9.1)
+## How the assistant works (0.10.0)
 
 Each shopper message runs as a LangGraph loop in `specialist_agent/assistant.py`. The local
 model (Ollama, `qwen3.5:9b` by default, or `SPECIALIST_MODEL`) decides every step by calling
@@ -92,7 +92,7 @@ a tool call the model wrote, the step is asked once more.
 
 ## The panel
 
-The side panel has three tabs: Chat, Cart and Trace. `turn-flow.js` runs one chat turn at a
+The side panel is one conversation stream, like a chat app: the reply is plain text on the page, the shopper's message a subtle bubble, and there are no tabs or boxes. The header has the status dot, a live cart pill ("3 · 5 420 DT") that opens a small cart popover with **Buy it for me**, a new-chat button, the **Control room** button and the pixel-look toggle. `turn-flow.js` runs one chat turn at a
 time: the message shows at once, Send is replaced by Stop, and the turn pauses whenever the
 backend needs a page read. Stop cancels the whole turn on the backend
 (`POST /v1/turns/<id>/cancel`); after the panel reopens, a turn is resumed only if
@@ -127,10 +127,38 @@ payment the bank's secure page opens next and the shopper types the card details
 the agent never asks for or types them. When a step needs something the agent does not
 have, it says what and waits for **Continue**.
 
+While the agent works, one grey line says what it is doing ("Searching Tunisianet for…"),
+and a finished turn folds into a quiet "Worked for 24 s · 7 steps" line that opens into a
+plain list. Each product the reply names is a link with a small photo and a "2 799 DT · In
+stock" line; products it does not name are a short plain list.
+
+**On the page.** When an answer ends and the active tab is a Tunisianet listing or search,
+`page-marks.js` dims the product tiles that are not among the answer's products and pins
+"Best pick" / "Alt" badges on the ones that are, matched by product id or URL, never by name.
+"Show on page" beside a product scrolls to its tile and pulses it. It only adds a style and
+badges: it never clicks or changes anything on the site, and it clears on the next message,
+on navigation, or with "Clear highlights".
+
+**Control room.** A full-page view (`control.html`) plays the current or last turn as a pixel
+shop: a robot walks from the desk (model steps) to the shelves (each search or page read, as a
+labelled box), the basket (products that passed drop in, near misses bounce out with what they
+lack) and the register (the reply prints as a receipt). The shopping list on the wall ticks
+each planned part when the reply goes out, and the robot scratches its head when the answer
+gate sends a reply back. Every beat is a recorded event (`story.js`), never an invented one;
+while a turn runs, new events are read every 1.5 s. Under the map: a 4× replay, the funnel
+(searched → matched → read → picked) and the time split (model time against pages and tools).
+"Technical view" shows the step list and the LangGraph graph with its checkpoints. Sprites are
+drawn as code (`pixel-art.js`): no images or fonts are downloaded.
+
+**Pixel look.** The header toggle switches the same panel to a pixel skin (dialogue boxes, a
+robot shopkeeper that walks while the agent works, products as item slots, the cart as an
+inventory bag). The modern look is the default; the choice is kept in `chrome.storage`, and
+reduced motion is respected.
+
 ## Check the application
 
 Run `python -m pip install -r requirements-dev.txt`, `python -m pytest -q`, and
-`node --test tests/test_extension_worker.mjs tests/test_panel.mjs` from this directory.
+`node --test tests/test_extension_worker.mjs tests/test_panel.mjs tests/test_views.mjs` from this directory.
 
 ## Team briefs
 

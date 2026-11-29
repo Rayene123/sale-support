@@ -23,7 +23,7 @@ globalThis.chrome = {
     id: EXTENSION,
     onInstalled: { addListener() {} },
     onMessage: { addListener(handler) { onMessage = handler; } },
-    getURL: () => PANEL,
+    getURL: path => "chrome-extension://" + EXTENSION + "/" + path,
     connectNative(host) {
       assert.equal(host, "com.specialist.langgraph");
       let receive;

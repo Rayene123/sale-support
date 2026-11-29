@@ -383,7 +383,9 @@ async function handle(message) {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
-  if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL("panel.html")) return;
+  // Only the extension's own pages: the side panel and the control room.
+  const page = String(sender.url || "").split("?")[0];
+  if (sender.id !== chrome.runtime.id || ![chrome.runtime.getURL("panel.html"), chrome.runtime.getURL("control.html")].includes(page)) return;
   handle(message).then(
     value => respond({ ok: true, value }),
     error => respond({ ok: false, error: error.message, status: error.status }),

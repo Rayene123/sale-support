@@ -79,4 +79,4 @@ $definition = @{
 [IO.File]::WriteAllText($manifest, ($definition | ConvertTo-Json -Compress), $encoding)
 & reg.exe add "HKCU\Software\Google\Chrome\NativeMessagingHosts\$hostName" /ve /t REG_SZ /d $manifest /f
 if ($LASTEXITCODE -ne 0) { throw 'Windows denied Chrome host registration. Run this from your signed-in Windows PowerShell.' }
-Write-Host 'Chrome host registered. Reload The Specialist 0.9.1 in chrome://extensions and click Connect.'
+Write-Host 'Chrome host registered. Reload The Specialist 0.10.0 in chrome://extensions and click Connect.'

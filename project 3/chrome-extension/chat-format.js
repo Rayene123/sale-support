@@ -264,6 +264,11 @@ export function stepText(event) {
   }
 }
 
+/** The quiet line a finished turn folds into: "Worked for 24 s · 7 steps". */
+export function workLine(seconds, count) {
+  return "Worked for " + seconds + " s · " + count + (count === 1 ? " step" : " steps");
+}
+
 /** The plain-word steps of a turn, in order, without repeats in a row. */
 export function turnSteps(events) {
   const steps = [];

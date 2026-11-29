@@ -8,151 +8,111 @@
 </head>
 <body>
   <header class="app-header">
-    <span class="brand-mark" aria-hidden="true">
-      <svg viewBox="0 0 24 24"><path d="M6 7h12l-1.2 9.2a2 2 0 0 1-2 1.8H9.2a2 2 0 0 1-2-1.8z"/><path d="M9 7a3 3 0 0 1 6 0"/><path d="m10 12.5 1.5 1.5 3-3"/></svg>
-    </span>
-    <div class="brand">
-      <h1>The Specialist</h1>
-      <p>Your Tunisianet shopping agent</p>
-    </div>
-    <button type="button" class="status" id="show-connection" data-online="false">
+    <span class="avatar" id="avatar" aria-hidden="true"></span>
+    <h1>The Specialist</h1>
+    <button type="button" class="status" id="show-connection" data-online="false" title="Connect to the local Specialist service">
       <i aria-hidden="true"></i><span>Connect</span>
+    </button>
+    <span class="spacer"></span>
+    <button type="button" class="cart-pill" id="cart-pill" aria-haspopup="dialog" aria-expanded="false" aria-controls="cart" title="Your Tunisianet cart">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="20" r="1.4"/><circle cx="18" cy="20" r="1.4"/><path d="M2.5 3.5h2.6l2.4 11.2a1.6 1.6 0 0 0 1.6 1.3h8.6a1.6 1.6 0 0 0 1.6-1.2l1.6-6.8H6.2"/></svg>
+      <span id="nav-quantity">Cart</span>
     </button>
     <button type="button" class="icon-button" id="new-chat" title="New chat" aria-label="New chat" hidden>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>
     </button>
+    <button type="button" class="icon-button" id="control-room" title="Control room: watch the agent work" aria-label="Open the control room">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4M7 12l3-3 2 2 4-4"/></svg>
+    </button>
+    <button type="button" class="icon-button" id="skin-toggle" title="Pixel look" aria-label="Switch to the pixel look" aria-pressed="false">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h4v4H4zM10 4h4v4h-4zM16 10h4v4h-4zM4 16h4v4H4zM10 10h4v4h-4zM16 16h4v4h-4z"/></svg>
+    </button>
   </header>
-  <nav class="tabs" aria-label="Workspace">
-    <button data-view="research" type="button" aria-controls="research" aria-pressed="true">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg>Chat
-    </button>
-    <button data-view="cart" type="button" aria-controls="cart" aria-pressed="false">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="20" r="1.4"/><circle cx="18" cy="20" r="1.4"/><path d="M2.5 3.5h2.6l2.4 11.2a1.6 1.6 0 0 0 1.6 1.3h8.6a1.6 1.6 0 0 0 1.6-1.2l1.6-6.8H6.2"/></svg>Cart <span id="nav-quantity" hidden></span>
-    </button>
-    <button data-view="graph" type="button" aria-controls="graph" aria-pressed="false">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="12" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M8.3 7.2 15.7 11M8.3 16.8l7.4-3.8"/></svg>Trace
-    </button>
-  </nav>
 
-  <main>
-    <section id="research" aria-label="Shopping chat">
-      <div id="conversation" class="conversation">
-        <div id="welcome" class="welcome">
-          <span class="welcome-mark" aria-hidden="true">
-            <svg viewBox="0 0 24 24"><path d="M12 3l1.8 4.6L18.5 9l-4.7 1.4L12 15l-1.8-4.6L5.5 9l4.7-1.4z"/><path d="M19 15l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z"/></svg>
-          </span>
-          <h2>What are you shopping for?</h2>
-          <p>I search Tunisianet, open the product pages and only quote what they say.</p>
-          <div class="chips" id="suggestions">
-            <button type="button" class="chip">A gaming laptop with 32 GB of RAM</button>
-            <button type="button" class="chip">Un réfrigérateur No Frost à moins de 3000 DT</button>
-            <button type="button" class="chip">A charger for the phone in my cart</button>
-          </div>
+  <section id="cart" class="cart-pop" role="dialog" aria-labelledby="cart-title" hidden>
+    <div class="pop-head">
+      <h2 id="cart-title">Your cart</h2>
+      <span class="subhead" id="cart-status" role="status">Not read yet.</span>
+      <button class="icon-button small" type="button" id="refresh-cart" title="Read the cart again" aria-label="Read the cart again">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.3-4.9L4 8"/><path d="M4 3.5V8h4.5"/><path d="M4 13a8 8 0 0 0 14.3 4.9L20 16"/><path d="M20 20.5V16h-4.5"/></svg>
+      </button>
+      <button class="icon-button small" type="button" id="close-cart" title="Close" aria-label="Close the cart">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+    <p id="cart-error" class="inline-error" role="alert" hidden></p>
+    <ul id="cart-items" class="cart-items"></ul>
+    <dl id="cart-summary" class="totals" hidden></dl>
+    <p id="checkout-guide" class="note" hidden></p>
+    <div class="actions">
+      <button class="button primary" type="button" id="agent-buy" disabled>Buy it for me</button>
+      <button class="button quiet" type="button" id="checkout" disabled>Checkout myself</button>
+      <button class="button quiet" type="button" id="open-cart">Open on Tunisianet</button>
+    </div>
+
+    <details class="profile" id="profile-box">
+      <summary><span>Delivery details for the agent</span><span class="count" id="profile-state"></span></summary>
+      <form id="profile" class="profile-form">
+        <p class="meta">Saved only in this browser. The agent types them into Tunisianet's checkout. It never asks for or types card details.</p>
+        <div class="field-row">
+          <label>First name<input name="firstName" autocomplete="given-name" required></label>
+          <label>Last name<input name="lastName" autocomplete="family-name" required></label>
         </div>
-        <div id="messages" class="messages" role="log" aria-live="polite" aria-label="Conversation"></div>
-      </div>
-      <div class="composer-area">
-        <form id="chat-form" class="composer">
-          <textarea id="chat-text" rows="1" maxlength="1200" placeholder="Ask about a product…" aria-label="Message The Specialist"></textarea>
-          <button class="send" id="send-message" type="submit" aria-label="Send">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
-          </button>
-          <button class="stop" id="stop" type="button" aria-label="Stop" hidden>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
-          </button>
-        </form>
-        <p class="composer-note">Answers come from the Tunisianet pages the agent reads.</p>
-      </div>
-    </section>
+        <label>E-mail<input name="email" type="email" autocomplete="email" required></label>
+        <label>Phone<input name="phone" type="tel" autocomplete="tel" required></label>
+        <label>Address<input name="address" autocomplete="street-address" required></label>
+        <div class="field-row">
+          <label>City<input name="city" autocomplete="address-level2" required></label>
+          <label>Postcode<input name="postcode" inputmode="numeric" autocomplete="postal-code"></label>
+        </div>
+        <label>Governorate<input name="state" autocomplete="address-level1" placeholder="e.g. Tunis"></label>
+        <label class="check"><input type="checkbox" name="consent"> I accept Tunisianet's terms of sale and privacy policy, and let the agent tick those boxes for me.</label>
+        <div class="actions"><button class="button quiet" type="submit">Save details</button><span class="count" id="profile-saved" role="status"></span></div>
+      </form>
+    </details>
 
-    <section id="cart" aria-labelledby="cart-title" hidden>
-      <div class="section-heading">
-        <div><h2 id="cart-title">Your cart</h2><p class="subhead" id="cart-status" role="status">Open this tab to read your cart.</p></div>
-        <button class="icon-button" type="button" id="refresh-cart" title="Read the cart again" aria-label="Read the cart again">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.3-4.9L4 8"/><path d="M4 3.5V8h4.5"/><path d="M4 13a8 8 0 0 0 14.3 4.9L20 16"/><path d="M20 20.5V16h-4.5"/></svg>
+    <div id="agent" class="agent" hidden aria-live="polite">
+      <h3 id="agent-title">The agent is checking out</h3>
+      <ol id="agent-steps" class="agent-steps"></ol>
+      <p id="agent-needs" class="note warn" hidden></p>
+      <div id="agent-review" class="review" hidden>
+        <dl id="review-facts" class="totals"></dl>
+        <fieldset id="payment-options" class="payments"><legend>Payment</legend></fieldset>
+        <p id="payment-note" class="meta"></p>
+        <button class="button primary wide" type="button" id="place-order">Place order</button>
+      </div>
+      <div class="actions">
+        <button class="button quiet" type="button" id="agent-continue" hidden>Continue</button>
+        <button class="button quiet" type="button" id="agent-close">Close</button>
+      </div>
+    </div>
+  </section>
+
+  <main id="research" aria-label="Shopping chat">
+    <div id="conversation" class="conversation">
+      <div id="welcome" class="welcome">
+        <h2>What are you shopping for?</h2>
+        <p>I search Tunisianet, open the product pages and only quote what they say.</p>
+        <div class="chips" id="suggestions">
+          <button type="button" class="chip">A gaming laptop with 32 GB of RAM</button>
+          <button type="button" class="chip">Un réfrigérateur No Frost à moins de 3000 DT</button>
+          <button type="button" class="chip">A charger for the phone in my cart</button>
+        </div>
+      </div>
+      <div id="messages" class="messages" role="log" aria-live="polite" aria-label="Conversation"></div>
+    </div>
+    <div class="composer-area">
+      <form id="chat-form" class="composer">
+        <textarea id="chat-text" rows="1" maxlength="1200" placeholder="Ask about a product…" aria-label="Message The Specialist"></textarea>
+        <button class="send" id="send-message" type="submit" aria-label="Send">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
         </button>
-      </div>
-      <p id="cart-error" class="inline-error" role="alert" hidden></p>
-      <div id="cart-items" class="cart-items"></div>
-      <div id="cart-summary" class="panel-box" hidden></div>
-      <p id="checkout-guide" class="notice" hidden></p>
-
-      <div class="actions cart-actions">
-        <button class="button primary" type="button" id="agent-buy" disabled>
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.8 4.6L18.5 9l-4.7 1.4L12 15l-1.8-4.6L5.5 9l4.7-1.4z"/></svg>Buy it for me
+        <button class="stop" id="stop" type="button" aria-label="Stop" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
         </button>
-        <button class="button secondary" type="button" id="checkout" disabled>Checkout myself</button>
-        <button class="button ghost" type="button" id="open-cart" title="Open the cart on Tunisianet">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6"/><path d="M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>Tunisianet cart
-        </button>
-      </div>
-
-      <details class="panel-box profile" id="profile-box">
-        <summary>
-          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>
-          <span>Delivery details for the agent</span><span class="count" id="profile-state"></span>
-        </summary>
-        <form id="profile" class="profile-form">
-          <p class="meta">Saved only in this browser. The agent types them into Tunisianet's checkout. It never asks for or types card details.</p>
-          <div class="field-row">
-            <label>First name<input name="firstName" autocomplete="given-name" required></label>
-            <label>Last name<input name="lastName" autocomplete="family-name" required></label>
-          </div>
-          <label>E-mail<input name="email" type="email" autocomplete="email" required></label>
-          <label>Phone<input name="phone" type="tel" autocomplete="tel" required></label>
-          <label>Address<input name="address" autocomplete="street-address" required></label>
-          <div class="field-row">
-            <label>City<input name="city" autocomplete="address-level2" required></label>
-            <label>Postcode<input name="postcode" inputmode="numeric" autocomplete="postal-code"></label>
-          </div>
-          <label>Governorate<input name="state" autocomplete="address-level1" placeholder="e.g. Tunis"></label>
-          <label class="check"><input type="checkbox" name="consent"> I accept Tunisianet's terms of sale and privacy policy, and let the agent tick those boxes for me.</label>
-          <div class="actions"><button class="button secondary" type="submit">Save details</button><span class="count" id="profile-saved" role="status"></span></div>
-        </form>
-      </details>
-
-      <div id="agent" class="panel-box agent" hidden aria-live="polite">
-        <div class="agent-head">
-          <span class="agent-orb" aria-hidden="true"></span>
-          <h3 id="agent-title">The agent is checking out</h3>
-        </div>
-        <ol id="agent-steps" class="agent-steps"></ol>
-        <p id="agent-needs" class="notice warn" hidden></p>
-        <div id="agent-review" class="review" hidden>
-          <dl id="review-facts" class="totals"></dl>
-          <fieldset id="payment-options" class="payments">
-            <legend>Payment</legend>
-          </fieldset>
-          <p id="payment-note" class="meta"></p>
-          <button class="button primary wide" type="button" id="place-order">Place order</button>
-        </div>
-        <div class="actions">
-          <button class="button secondary" type="button" id="agent-continue" hidden>Continue</button>
-          <button class="button ghost" type="button" id="agent-close">Close</button>
-        </div>
-      </div>
-    </section>
-
-    <section id="graph" aria-labelledby="graph-title" hidden>
-      <h2 id="graph-title">Turns</h2>
-      <p id="graph-empty" class="subhead">Each message you send appears here with the steps the agent took.</p>
-      <ol id="turn-list" class="turn-list"></ol>
-      <div id="trace" class="panel-box trace" hidden>
-        <div class="trace-head">
-          <button type="button" class="text-action" id="trace-back">← All turns</button>
-          <span id="trace-title" class="trace-title"></span>
-        </div>
-        <ol id="timeline" class="timeline"></ol>
-        <details class="graph-details">
-          <summary>LangGraph view</summary>
-          <div id="topology"></div>
-          <label for="graph-step" class="inline spread"><span>Checkpoint</span><span id="step-count" class="count"></span></label>
-          <input type="range" id="graph-step" min="0" max="0" value="0">
-          <p id="step-detail" aria-live="polite"></p>
-        </details>
-      </div>
-      <p id="trace-error" class="inline-error" role="alert" hidden></p>
-    </section>
+      </form>
+      <p class="composer-note"><span id="marks-note" hidden>Picks highlighted on the page · <button type="button" class="text-action" id="clear-marks">Clear highlights</button></span><span id="plain-note">Answers come from the Tunisianet pages the agent reads.</span></p>
+    </div>
   </main>
   <div id="toast" class="toast" role="status" hidden></div>
   <script type="module" src="panel.js"></script>

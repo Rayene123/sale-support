@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>The Specialist · Control room</title>
+  <link rel="stylesheet" href="control.css">
+</head>
+<body>
+  <header class="bar">
+    <h1>CONTROL ROOM</h1>
+    <label class="picker">Turn <select id="turn-picker" aria-label="Choose a turn"></select></label>
+    <span id="live-badge" class="live" hidden>● LIVE</span>
+    <span class="spacer"></span>
+    <button type="button" id="technical" class="pixel-button" aria-pressed="false">Technical view</button>
+  </header>
+
+  <main>
+    <section id="map-view" aria-label="The shop map">
+      <div class="stage">
+        <canvas id="map" width="960" height="540" aria-label="A pixel shop where the agent works through this turn"></canvas>
+      </div>
+      <p id="caption" class="caption" aria-live="polite">Loading the turn…</p>
+      <div class="controls">
+        <button type="button" id="replay" class="pixel-button">▶ Replay 4×</button>
+        <p id="funnel" class="funnel"></p>
+      </div>
+      <div class="timebar" aria-label="Where the time went">
+        <div id="time-model" class="segment model"></div>
+        <div id="time-page" class="segment page"></div>
+      </div>
+      <p id="time-legend" class="legend"></p>
+      <ol id="log" class="log"></ol>
+    </section>
+
+    <section id="technical-view" aria-label="Technical view" hidden>
+      <h2>Steps</h2>
+      <ol id="timeline" class="timeline"></ol>
+      <h2>LangGraph</h2>
+      <div id="topology"></div>
+      <label for="graph-step" class="inline"><span>Checkpoint</span><span id="step-count" class="count"></span></label>
+      <input type="range" id="graph-step" min="0" max="0" value="0">
+      <p id="step-detail"></p>
+    </section>
+    <p id="error" class="error" role="alert" hidden></p>
+  </main>
+  <script type="module" src="control.js"></script>
+</body>
+</html>
