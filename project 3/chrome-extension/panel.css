@@ -153,6 +153,10 @@ main > section:not(#research) { overflow: auto; padding: var(--s2) var(--s4) var
 .reply ul, .reply ol { padding-left: 20px; display: grid; gap: 3px; }
 .reply li > ul { margin-top: 2px; }
 .reply strong { font-weight: 650; }
+.reply a:has(strong) { text-decoration: none; border-bottom: 1.5px solid color-mix(in srgb, var(--accent) 35%, transparent); transition: border-color .15s; }
+.reply a:has(strong):hover { border-bottom-color: var(--accent); }
+.card-title a { color: inherit; text-decoration: none; }
+.card-title a:hover { color: var(--accent); }
 .caret::after {
   content: ""; display: inline-block; width: 7px; height: 1.05em; margin-left: 2px; vertical-align: -2px;
   border-radius: 2px; background: var(--accent); animation: blink 1s steps(1) infinite;

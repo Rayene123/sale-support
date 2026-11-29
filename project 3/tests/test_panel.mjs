@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { dinars, fieldLabel, renderReply, stepText, turnSteps } from "../chrome-extension/chat-format.js";
+import { dinars, fieldLabel, productLink, renderReply, stepText, turnSteps } from "../chrome-extension/chat-format.js";
 import { MAX_RUNS, TurnFlow } from "../chrome-extension/turn-flow.js";
 import { revealedAt } from "../chrome-extension/typewriter.js";
 
@@ -233,4 +233,22 @@ test("the typing effect is quick for short replies and never long for long ones"
   // A long reply is fully shown after two seconds.
   assert.equal(revealedAt(2000, 4000), 4000);
   assert.ok(revealedAt(1000, 4000) < 4000);
+});
+
+test("a product named in bold links to its page when exactly one card fits", () => {
+  const cards = [
+    { title: "PC Portable Gamer MSI Thin GF63 i5 12è Gén 16Go RTX 3050", url: "https://www.tunisianet.com.tn/pc-portable-gamer/818-msi.html" },
+    { title: "PC Portable Gamer MSI Katana 15 i7 13è Gén 32Go RTX 4070", url: "https://www.tunisianet.com.tn/pc-portable-gamer/813-msi.html" },
+    { title: "Écran Gamer Xiaomi G27i", url: "https://evil.example/x.html" },
+  ];
+  assert.equal(productLink("MSI Thin GF63", cards), cards[0].url);
+  assert.equal(productLink("msi katana 15", cards), cards[1].url);
+  // A name two cards share, or a card off the store, links nowhere.
+  assert.equal(productLink("MSI", cards), null);
+  assert.equal(productLink("Xiaomi G27i", cards), null);
+  const reply = renderReply(doc, "Take the **MSI Thin GF63** or the **MSI**.", cards);
+  const links = elements(reply).filter(node => node.tagName === "A");
+  assert.equal(links.length, 1);
+  assert.equal(links[0].attributes.href, cards[0].url);
+  assert.equal(links[0].textContent, "MSI Thin GF63");
 });

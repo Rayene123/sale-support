@@ -95,7 +95,8 @@ Trace tab lists turns only, and the cart is read when its tab opens, when the st
 announces a change, after a turn that may have changed it and on Refresh, never on a timer. A chat idle for two hours stays readable but the next message
 starts fresh. While a turn runs, its steps appear in plain words from the turn's events and
 fold into "Worked for 24 s, 7 steps" when it ends. `chat-format.js` renders bold, lists, line
-breaks and store links by building DOM nodes (never `innerHTML`); product cards show the
+breaks and store links by building DOM nodes (never `innerHTML`); a product named in bold
+links to its page when exactly one card's title holds every word of the name; product cards show the
 store photo, price and stock, with the page evidence under one "Sources (n)" line.
 
 The reply is complete (it passed the answer gate) before it shows, and `typewriter.js`
@@ -133,4 +134,4 @@ Start with the four role briefs and the shared requirements and contracts in the
 | 3 | Verification, evaluation, and threat model | [Verification and evaluation](docs/monday-2026-11-16/docs/person-3-evaluation-and-threat-model.md) |
 | 4 | Integration, observability, and delivery | [Observability and release](docs/monday-2026-11-16/docs/person-4-observability-cli-and-release.md) |
 
-The previous implementation is kept in git history on `project3-before-rewrite` at `5087c3c`, with its handoffs and release guide.
+The previous implementation is on the local branch `project3-before-rewrite` at `5087c3c`, with its handoffs and release guide.

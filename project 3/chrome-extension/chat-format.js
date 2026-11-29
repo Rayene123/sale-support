@@ -41,7 +41,35 @@ export function storeLink(value) {
 
 const INLINE = /\*\*(.+?)\*\*|__(.+?)__|\[([^\]\n]{1,200})\]\((https?:\/\/[^\s)]+)\)|(https:\/\/www\.tunisianet\.com\.tn\/[^\s)<>"]+)/g;
 
-function inline(doc, text) {
+const fold = text => String(text ?? "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
+const words = text => fold(text).match(/[a-z0-9]+/g) || [];
+
+/**
+ * The store page of the one product whose title holds every word of `name`
+ * ("MSI Thin GF63" in "PC Portable Gamer MSI Thin GF63 i5 ..."), or null when
+ * no product or more than one fits.
+ */
+export function productLink(name, products = []) {
+  const wanted = words(name);
+  if (!wanted.length) return null;
+  const fits = products.filter(product => {
+    const title = new Set(words(product?.title));
+    return wanted.every(word => title.has(word));
+  });
+  const links = [...new Set(fits.map(product => storeLink(product.url)).filter(Boolean))];
+  return links.length === 1 ? links[0] : null;
+}
+
+function anchor(doc, href, child) {
+  const link = doc.createElement("a");
+  link.setAttribute("href", href);
+  link.setAttribute("target", "_blank");
+  link.setAttribute("rel", "noopener noreferrer");
+  link.append(child);
+  return link;
+}
+
+function inline(doc, text, products = []) {
   const fragment = doc.createDocumentFragment();
   let last = 0;
   for (const match of text.matchAll(INLINE)) {
@@ -50,16 +78,13 @@ function inline(doc, text) {
     if (bold !== undefined || boldAlt !== undefined) {
       const strong = doc.createElement("strong");
       strong.append(doc.createTextNode(bold ?? boldAlt));
-      fragment.append(strong);
+      // A product named in bold links to its page when exactly one card fits.
+      const target = productLink(bold ?? boldAlt, products);
+      fragment.append(target ? anchor(doc, target, strong) : strong);
     } else {
       const target = storeLink(href ?? bare);
       if (target) {
-        const link = doc.createElement("a");
-        link.setAttribute("href", target);
-        link.setAttribute("target", "_blank");
-        link.setAttribute("rel", "noopener noreferrer");
-        link.append(doc.createTextNode(label ?? bare));
-        fragment.append(link);
+        fragment.append(anchor(doc, target, doc.createTextNode(label ?? bare)));
       } else {
         // A link anywhere else stays plain text.
         fragment.append(doc.createTextNode(label ?? whole));
@@ -72,7 +97,7 @@ function inline(doc, text) {
 }
 
 /** Light Markdown (bold, lists, line breaks, store links) as DOM nodes. */
-export function renderReply(doc, text) {
+export function renderReply(doc, text, products = []) {
   const root = doc.createElement("div");
   root.className = "reply";
   root.setAttribute("dir", "auto");
@@ -83,7 +108,7 @@ export function renderReply(doc, text) {
     const paragraph = doc.createElement("p");
     lines.forEach((line, index) => {
       if (index) paragraph.append(doc.createElement("br"));
-      paragraph.append(inline(doc, line));
+      paragraph.append(inline(doc, line, products));
     });
     root.append(paragraph);
     lines = [];
@@ -104,7 +129,7 @@ export function renderReply(doc, text) {
     flush();
     const ordered = bullet[1] !== undefined;
     const item = doc.createElement("li");
-    item.append(inline(doc, bullet[2]));
+    item.append(inline(doc, bullet[2], products));
     // An indented bullet under an item stays inside that item.
     const parent = /^\s{2,}/.test(raw) && list ? list.lastChild : null;
     if (parent) {

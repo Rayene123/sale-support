@@ -142,7 +142,10 @@ function productCard(card, language, index = 0) {
   } else {
     node.append(element("div", undefined, "card-image empty"));
   }
-  node.append(element("h3", card.title, "card-title"));
+  const title = element("h3", undefined, "card-title");
+  const titleLink = storeAnchor(card.url, card.title);
+  title.append(titleLink || card.title);
+  node.append(title);
   const facts = card.facts || [];
   const pills = element("div", undefined, "pills");
   const price = facts.find(fact => fact.field === "price_millimes");
@@ -222,7 +225,7 @@ function messageNode(message) {
   }
   const bubble = element("article", undefined, "message assistant");
   if (message.work?.steps?.length) bubble.append(workSummary(message.work));
-  bubble.append(renderReply(document, message.text));
+  bubble.append(renderReply(document, message.text, message.cards || []));
   if (message.cards?.length) {
     const row = element("div", undefined, "cards");
     message.cards.forEach((card, index) => row.append(productCard(card, message.language, index)));
