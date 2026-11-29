@@ -1,33 +1,46 @@
 """Route each conversation turn through LangGraph and preserve its trace."""
 
 import re
+from threading import RLock
 from time import perf_counter
 from typing import Literal, TypedDict
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from pydantic import Field, ValidationError
 
+from .answer_language import detect_locale, say
 from .attributes import words
 from .cart import CartReadError, parse_cart
+from .clarification import PendingQuestion, QuestionOption, new_task
 from .chat import _GREETING, catalog_query, parse_turn
-from .money import AmbiguousBudget, budget_edit, extract_budget, mentions_budget
-from .contracts import AttributeConstraint, Contract, Requirements
+from .money import (
+    AmbiguousBudget,
+    PriceSpan,
+    budget_edit,
+    extract_budget,
+    original_spans,
+)
+from .contracts import CompatibilityTarget, Contract, Requirements
 from .language import Intent, LocalLanguage, fallback_intent, normalize_budget_words
-from .relevance import offer_matches, product_type
-from .response import render_response
+from .relevance import identity_verdict, offer_identity, product_type
+from .verifier import verified_case_view
 from .shopping_answer import (
     case_facts,
     compare_products,
     display_value,
+    empty_answer,
     field_label,
     format_budget,
+    project_cards,
     shopping_summary,
 )
 from .shopping_request import (
+    cart_product_request,
     comparison_request,
     multi_tasks,
+    merge_request,
     product_ordinals,
     requested_field,
 )
@@ -70,6 +83,9 @@ class TurnState(TypedDict, total=False):
     prior_displayed: list[dict]
     comparison: bool
     cart_followup: str | None
+    cart_selection: dict
+    question: dict
+    legacy: bool
 
 
 def event(state, name, reason, started=None):
@@ -98,6 +114,7 @@ def search_description(requirements: Requirements) -> str:
 class Conversation:
     def __init__(self, coordinator, saver, language: LocalLanguage | None):
         self.coordinator = coordinator
+        self.turn_lock = RLock()
         self.language = language
         workflow = StateGraph(TurnState)
         workflow.add_node("interpret", self.interpret)
@@ -124,31 +141,7 @@ class Conversation:
         return {"configurable": {"thread_id": "turn-" + turn_id}}
 
     def case(self, case_id):
-        if not case_id:
-            return None
-        case = self.coordinator.get(case_id)
-        if case.requirements.category != "catalog" or not case.match_ids:
-            return case
-        # Saved runs from earlier versions may contain titles accepted by the former
-        # keyword verifier. Don't reuse them in explanations or comparisons.
-        offers = {offer.listing_id: offer for offer in case.offers}
-        kept = []
-        for listing_id in case.match_ids:
-            offer = offers[listing_id]
-            if offer_matches(
-                case.requirements.subject or case.requirements.query,
-                offer,
-                detail_only=True,
-            ):
-                kept.append(listing_id)
-        if len(kept) == len(case.match_ids):
-            return case
-        return case.model_copy(
-            update={
-                "match_ids": tuple(kept),
-                "stop_reason": case.stop_reason if kept else "no_matching_offer",
-            }
-        )
+        return verified_case_view(self.coordinator.get(case_id)) if case_id else None
 
     def interpret(self, state):
         started = perf_counter()
@@ -165,9 +158,22 @@ class Conversation:
             [request.case_id] if request.case_id else []
         )
         if search_cases:
-            target = self.case(search_cases[0]) if len(search_cases) == 1 else None
+            target = (
+                self.case(search_cases[0])
+                if len(search_cases) == 1
+                else previous or self.case(search_cases[-1])
+            )
             if target:
                 previous = target
+        if (
+            prior.get("question")
+            and not request.start_url
+            and not new_task(request.message)
+        ):
+            question = PendingQuestion.model_validate(prior["question"])
+            return self.resolve_question(
+                state, request, prior, question, search_cases, started
+            )
         context = {
             "previous_request": previous.requirements.model_dump(mode="json")
             if previous
@@ -203,9 +209,28 @@ class Conversation:
             else:
                 inferred = self.language.interpret(request.message, context)
                 language_source = "model" if inferred else "local rules"
+        locale = detect_locale(
+            request.message,
+            inferred.language if inferred else None,
+            prior.get("intent", {}).get("language"),
+        )
         normalized = normalize_budget_words(request.message)
         try:
             local_action = fallback_intent(request.message, previous is not None)
+            field = requested_field(request.message)
+            if (
+                previous
+                and field
+                and re.match(
+                    r"^(?:which|what|is|does|how much|quel|est ce|combien|هل)\b",
+                    words(request.message),
+                )
+                and not request.start_url
+                and "https://" not in request.message
+            ):
+                local_action = "inspect"
+                if not inferred or inferred.action not in {"inspect", "compare"}:
+                    inferred = Intent(action="inspect", requested_field=field)
             tasks = (
                 multi_tasks(inferred, request.message)
                 if local_action not in {"cart", "complements", "checkout", "clarify"}
@@ -220,7 +245,7 @@ class Conversation:
                 )
                 return {
                     "intent": (inferred or Intent(action=action))
-                    .model_copy(update={"action": action})
+                    .model_copy(update={"action": action, "language": locale})
                     .model_dump(mode="json"),
                     "tasks": tasks,
                     "search_cases": search_cases,
@@ -232,8 +257,22 @@ class Conversation:
                         started,
                     ),
                 }
+            price_spans: list[PriceSpan] = []
+            _, limits = extract_budget(normalized, evidence=price_spans)
+            if price_spans:
+                recorded = " / ".join(
+                    f"{span.text!r} [{span.start}:{span.end}] = {span.amount} millimes"
+                    for span in original_spans(request.message, normalized, price_spans)
+                )
+                language_source += f"; price wording {recorded}"
+                proposed = inferred.max_price_millimes if inferred else None
+                if proposed is not None and proposed != limits.get(
+                    "max_price_millimes"
+                ):
+                    language_source += (
+                        "; model price disagreed with the shopper's amount"
+                    )
             if inferred and inferred.action in {"search", "refine", "complements"}:
-                _, limits = extract_budget(normalized)
                 if previous and inferred.action == "refine":
                     edited = budget_edit(
                         normalized, previous.requirements.max_price_millimes
@@ -259,7 +298,11 @@ class Conversation:
                             and requested_type != translated_type
                         ):
                             updates["query"] = req.query
-                        if requested_type and proposed_type != requested_type:
+                        if requested_type and (
+                            proposed_type != requested_type
+                            or identity_verdict(req.subject, inferred.subject or "")
+                            is not True
+                        ):
                             updates["subject"] = req.subject
                         if req.attributes:
                             explicit = {value.key for value in req.attributes}
@@ -275,28 +318,16 @@ class Conversation:
                             updates["require_in_stock"] = True
                         if req.ranking != "value":
                             updates["preferences"] = (req.ranking,)
-                if "max_price_millimes" in limits:
-                    updates.update(
-                        max_price_millimes=limits["max_price_millimes"],
-                        remove_budget=False,
-                    )
-                elif not mentions_budget(request.message):
-                    updates["max_price_millimes"] = None
-                if inferred.remove_budget and not re.search(
-                    r"\b(?:no|remove|ignore|without|sans|enleve)\b",
-                    words(request.message),
-                ):
-                    updates["remove_budget"] = False
                 inferred = inferred.model_copy(update=updates)
                 if inferred.action == "search" and not inferred.query:
                     inferred = None
-            else:
-                limits = {}
         except (AmbiguousBudget, ValidationError):
             return {
-                "intent": Intent(action="clarify").model_dump(mode="json"),
+                "intent": Intent(action="clarify", language=locale).model_dump(
+                    mode="json"
+                ),
                 "search_cases": search_cases,
-                "reply": "Could you confirm the product and budget in DT for each item?",
+                "reply": say(locale, "amount_question"),
                 "events": event(
                     state,
                     "clarification_needed",
@@ -359,6 +390,15 @@ class Conversation:
                     inferred = Intent(action="refine")
                 else:
                     inferred = Intent(action="refine" if refinement else "search")
+            elif action == "complements" and (
+                accessory := cart_product_request(normalized)
+            ):
+                inferred = Intent(
+                    action="complements",
+                    query=accessory.query,
+                    subject=accessory.subject,
+                    attributes=accessory.attributes,
+                )
             elif action == "inspect":
                 inferred = Intent(
                     action="inspect", reference=references[0] if references else None
@@ -370,7 +410,9 @@ class Conversation:
                     action=action or ("explain" if "explain" in fallback else "greet")
                 )
         return {
-            "intent": inferred.model_dump(mode="json"),
+            "intent": inferred.model_copy(update={"language": locale}).model_dump(
+                mode="json"
+            ),
             "previous": previous.case_id if previous else request.case_id,
             "search_cases": search_cases,
             "prior_displayed": prior.get("displayed", []),
@@ -386,6 +428,100 @@ class Conversation:
                 f"Understood as {inferred.action} ({language_source})",
                 started,
             ),
+        }
+
+    def ask(self, state, action, prompt, *, options=(), field=None, source=None):
+        request = state["request"]
+        locale = state.get("intent", {}).get("language", "en")
+        if locale != "en":
+            prompt = say(
+                locale,
+                {
+                    "inspect": "which_item",
+                    "refine": "which_refine",
+                    "cart_item": "which_cart",
+                    "cart_model": "model_question",
+                }[action],
+            )
+        question = PendingQuestion(
+            action=action,
+            prompt=prompt,
+            options=options,
+            field=field,
+            source_case=source.case_id if source else None,
+            source_revision=source.revision if source else None,
+            original=state.get("cart_selection", {}).get("wording")
+            or request["message"],
+            intent=state.get("intent"),
+            limits=state.get("budget_limits", {}),
+            language=state.get("intent", {}).get("language", "en"),
+        )
+        return {"reply": prompt, "question": question.model_dump(mode="json")}
+
+    def resolve_question(self, state, request, prior, question, roots, started):
+        selected = question.resolve(request.message)
+        common = {
+            "search_cases": roots,
+            "previous": prior.get("previous"),
+            "prior_displayed": prior.get("displayed", []),
+            "events": event(
+                state,
+                "interpreted",
+                f"Answered pending {question.action} question",
+                started,
+            ),
+        }
+        if selected is None:
+            return common | {
+                "intent": Intent(
+                    action="clarify", language=question.language
+                ).model_dump(mode="json"),
+                "question": question.model_dump(mode="json"),
+                "reply": question.prompt,
+            }
+        if question.action == "inspect":
+            return common | {
+                "intent": Intent(
+                    action="search",
+                    requested_field=question.field,
+                    language=question.language,
+                ).model_dump(mode="json"),
+                "start_url": selected.url,
+            }
+        if question.action == "refine":
+            original = Intent.model_validate(question.intent or {"action": "refine"})
+            target = self.case(selected.id)
+            if not target or selected.id not in roots:
+                return common | {
+                    "intent": Intent(action="clarify").model_dump(mode="json"),
+                    "reply": question.prompt,
+                }
+            message = normalize_budget_words(question.original)
+            parsed = parse_turn(message, target)
+            return common | {
+                "intent": original.model_copy(
+                    update={"target_item": roots.index(selected.id) + 1}
+                ).model_dump(mode="json"),
+                "previous": target.case_id,
+                "requirements": parsed["requirements"].model_dump(mode="json")
+                if parsed.get("requirements")
+                else None,
+                "budget_limits": question.limits,
+            }
+        option = question.options[0] if question.action == "cart_model" else selected
+        cart_intent = Intent.model_validate(
+            question.intent or {"action": "complements"}
+        )
+        return common | {
+            "intent": cart_intent.model_dump(mode="json"),
+            "budget_limits": question.limits,
+            "cart_selection": {
+                "url": option.url,
+                "variant": option.variant,
+                "reference": selected if question.action == "cart_model" else None,
+                "requires_fit": question.field == "spec_compatibility",
+                "wording": question.original,
+            },
         }
 
     def start_search(self, state, requirements, start_url=None):
@@ -410,6 +546,14 @@ class Conversation:
 
     def route(self, state):
         intent = Intent.model_validate(state["intent"])
+        locale = intent.language
+        if state.get("legacy"):
+            if len(state.get("tasks", [])) > 1 or intent.action == "complements":
+                return {
+                    "reply": "Use The Specialist chat panel to continue a multi-step request."
+                }
+            if intent.action in {"cart", "checkout"}:
+                return {"view": "cart", "reply": "I'll check your Tunisianet cart."}
         if state.get("tasks"):
             return self.next_task(state)
         if intent.action == "clarify":
@@ -427,9 +571,23 @@ class Conversation:
         previous = self.case(state.get("previous"))
         if intent.action == "refine" and len(roots) > 1:
             if intent.target_item is None or intent.target_item > len(roots):
-                return {
-                    "reply": "Which item do you want to change? Give its product name or number."
-                }
+                options = tuple(
+                    QuestionOption(
+                        id=item.case_id,
+                        name=item.requirements.subject
+                        or item.requirements.query
+                        or "Product",
+                    )
+                    for root in roots
+                    if (item := self.case(root))
+                )
+                return self.ask(
+                    state,
+                    "refine",
+                    "Which item do you want to change? Give its product name or number.",
+                    options=options,
+                    source=previous,
+                )
             previous = self.case(roots[intent.target_item - 1])
         if intent.action in {"search", "refine", "retry"}:
             try:
@@ -437,45 +595,15 @@ class Conversation:
                     requirements = Requirements.model_validate(state["requirements"])
                 else:
                     use_previous = previous and intent.action in {"refine", "retry"}
-                    values = (
-                        previous.requirements.model_dump()
-                        if use_previous
-                        else {"require_in_stock": False}
+                    requirements = merge_request(
+                        intent,
+                        state["request"]["message"],
+                        local=parse_turn(
+                            normalize_budget_words(state["request"]["message"]), None
+                        ).get("requirements"),
+                        limits=state.get("budget_limits", {}),
+                        previous=previous.requirements if use_previous else None,
                     )
-                    if intent.query:
-                        values["query"] = intent.query.strip()
-                        values["subject"] = (
-                            catalog_query(intent.subject)
-                            if intent.subject
-                            else values["query"]
-                        )
-                    if intent.remove_budget:
-                        values.update(
-                            max_price_millimes=None,
-                            min_price_millimes=None,
-                            max_price_exclusive=False,
-                        )
-                    if intent.max_price_millimes is not None:
-                        values["max_price_millimes"] = intent.max_price_millimes
-                    if intent.require_in_stock is not None:
-                        values["require_in_stock"] = intent.require_in_stock
-                    changed_keys = {attr.key for attr in intent.attributes}
-                    values["attributes"] = (
-                        *(
-                            attr
-                            for attr in values.get("attributes", ())
-                            if attr["key"] not in changed_keys
-                        ),
-                        *intent.attributes,
-                    )
-                    if intent.soft_attributes:
-                        values["preferences"] = intent.soft_attributes
-                    if intent.use_case:
-                        values["use_case"] = intent.use_case
-                    if intent.preferences:
-                        values["ranking"] = intent.preferences[0]
-                    values.update(state.get("budget_limits", {}))
-                    requirements = Requirements.model_validate(values)
             except ValidationError:
                 return {
                     "reply": "I couldn't read the requested filters. Tell me the product and your budget in one sentence."
@@ -499,6 +627,13 @@ class Conversation:
                     values = requirements.model_dump()
                     values.update(requested_field=field, require_in_stock=False)
                     requirements = Requirements.model_validate(values)
+            if any(
+                re.search(r"\b(?:must|doit|obligatoire|required)\b", phrase, re.I)
+                for phrase in requirements.unresolved
+            ):
+                return {
+                    "reply": "What measurable requirement should I check for that must-have?"
+                }
             result = self.start_search(state, requirements, start)
             if not (start and retailer_listing_id(start)):
                 if intent.action == "refine" and len(roots) > 1:
@@ -513,6 +648,13 @@ class Conversation:
             return result
         if intent.action == "inspect":
             displayed = state.get("prior_displayed", [])
+            field = intent.requested_field or requested_field(
+                state["request"]["message"]
+            )
+            if intent.reference is None:
+                ordinals = product_ordinals(state["request"]["message"])
+                if len(ordinals) == 1:
+                    intent = intent.model_copy(update={"reference": ordinals[0]})
             if displayed and (intent.reference is not None or len(displayed) == 1):
                 index = (intent.reference or 1) - 1
                 if index < len(displayed):
@@ -525,13 +667,23 @@ class Conversation:
                         ),
                         displayed[index]["url"],
                     )
-                return {
-                    "reply": "That product number isn't in the previous answer. Which listing should I check?"
-                }
+                return self.ask(
+                    state,
+                    "inspect",
+                    "That product number isn't in the previous answer. Which listing should I check?",
+                    options=displayed,
+                    field=field,
+                    source=previous,
+                )
             if len(displayed) > 1:
-                return {
-                    "reply": "Which product should I check? Give its name or number from the last answer."
-                }
+                return self.ask(
+                    state,
+                    "inspect",
+                    "Which product should I check? Give its name or number from the last answer.",
+                    options=displayed,
+                    field=field,
+                    source=previous,
+                )
             if previous:
                 matches = {
                     offer.listing_id: offer
@@ -539,9 +691,21 @@ class Conversation:
                     if offer.listing_id in previous.match_ids
                 }
                 if intent.reference is None and len(matches) > 1:
-                    return {
-                        "reply": "Which product should I check? You can say the first one or give me its name."
-                    }
+                    options = tuple(
+                        QuestionOption(
+                            id=item.listing_id, name=item.title, url=item.url
+                        )
+                        for key in previous.match_ids
+                        if (item := matches.get(key))
+                    )
+                    return self.ask(
+                        state,
+                        "inspect",
+                        "Which product should I check? You can say the first one or give me its name.",
+                        options=options,
+                        field=field,
+                        source=previous,
+                    )
                 index = (intent.reference or 1) - 1
                 if index < len(matches):
                     target = matches[previous.match_ids[index]]
@@ -595,11 +759,12 @@ class Conversation:
                         facts["products"],
                         intent.requested_field
                         or requested_field(state["request"]["message"]),
+                        locale,
                     )
                     if intent.action == "compare"
-                    else shopping_summary(facts)
+                    else shopping_summary(facts, locale)
                     if facts["products"]
-                    else render_response(previous).text
+                    else empty_answer(previous, locale)
                 ),
                 "events": event(
                     state,
@@ -612,6 +777,10 @@ class Conversation:
                 self.coordinator.cancel(previous.case_id)
                 return {"reply": "I stopped the current search."}
             return {"reply": "There’s no active search to stop."}
+        if intent.action == "greet" and _GREETING.fullmatch(
+            state["request"]["message"].strip()
+        ):
+            return {"reply": say(locale, "greet")}
         return {
             "reply": state.get("reply")
             or (
@@ -637,6 +806,7 @@ class Conversation:
         started = perf_counter()
         result = {"pending": None}
         intent = Intent.model_validate(state["intent"])
+        locale = intent.language
         if pending == "cart":
             try:
                 cart = parse_cart(provided.html or "")
@@ -657,37 +827,80 @@ class Conversation:
             if provided.duration_ms is not None:
                 result["events"][-1]["duration_ms"] = provided.duration_ms
             if not names:
-                return result | {"reply": "Your Tunisianet cart is empty."}
+                return result | {"reply": say(locale, "empty_cart")}
             if intent.action != "complements":
                 rows = [f"{item.quantity} × {item.name}" for item in cart.items]
-                total = f" Your total is {cart.total}." if cart.total else ""
+                total = (
+                    " " + say(locale, "cart_total", total=cart.total)
+                    if cart.total
+                    else ""
+                )
                 result["facts"] = {
                     "cart": rows,
                     "total": cart.total,
                     "checkout": intent.action == "checkout",
                 }
-                result["reply"] = "Your cart has " + ", ".join(rows) + "." + total
+                result["reply"] = (
+                    say(locale, "cart_contents", rows=", ".join(rows)) + total
+                )
                 if intent.action == "checkout":
-                    result["reply"] += (
-                        " Review it in Cart, then select Continue to checkout."
-                    )
+                    result["reply"] += " " + say(locale, "checkout")
                     result["view"] = "cart"
                 return result
-            index = (intent.reference or 1) - 1
+            remembered = state.get("cart_selection", {})
+            captured = tuple(
+                QuestionOption(
+                    id=retailer_listing_id(item.url),
+                    name=item.name,
+                    url=item.url,
+                    reference=item.reference,
+                    variant=item.variant,
+                )
+                for item in cart.items
+            )
+            if remembered.get("url"):
+                picked = [
+                    index
+                    for index, item in enumerate(captured)
+                    if (item.url, item.variant)
+                    == (remembered["url"], remembered.get("variant"))
+                ]
+                if len(picked) != 1:
+                    return result | self.ask(
+                        state,
+                        "cart_item",
+                        "The cart changed. Which item should I use now?",
+                        options=captured,
+                        field="spec_compatibility"
+                        if remembered.get("requires_fit")
+                        else None,
+                    )
+                index = picked[0]
+            else:
+                index = (intent.reference or 1) - 1
             if index >= len(cart.items) or (
-                intent.reference is None and len(cart.items) > 1
+                not remembered.get("url")
+                and intent.reference is None
+                and len(cart.items) > 1
             ):
-                return result | {
-                    "reply": "Which cart item should I use? Give its item number.",
-                    "cart_followup": "item",
-                }
+                fit = re.search(
+                    r"\b(?:compatible|fits?|works? with|right for|convient|compatibilite)\b",
+                    words(state["request"]["message"]),
+                )
+                return result | self.ask(
+                    state,
+                    "cart_item",
+                    "Which cart item should I use? Give its item number.",
+                    options=captured,
+                    field="spec_compatibility" if fit else None,
+                )
             selected = cart.items[index]
             if not intent.query:
                 return result | {
                     "reply": f"What kind of accessory would you like for {selected.name}?",
                     "cart_followup": "accessory",
                 }
-            name, query = selected.name, intent.query
+            name = selected.name
             context = {
                 "cart_item": name,
                 "cart_listing": selected.url,
@@ -695,52 +908,51 @@ class Conversation:
                 "compatibility": "Exact fit has not been verified.",
             }
             requested_fit = re.search(
-                r"\b(compatible|fits?|compatibilite)\b",
+                r"\b(compatible|fits?|will work with|works? with|right for|convient|compatibilite)\b",
                 words(state["request"]["message"]),
             )
-            # Look for a model reference with letters and digits rather than inferring fit from a category.
-            references = re.findall(
-                r"\b(?=[A-Za-z0-9-]{5,24}\b)(?=[A-Za-z0-9-]*[A-Za-z])(?=[A-Za-z0-9-]*\d)[A-Za-z][A-Za-z0-9-]+\b",
-                " ".join(filter(None, (name, selected.variant if selected else None))),
+            requested_fit = bool(
+                requested_fit or state.get("cart_selection", {}).get("requires_fit")
             )
-            references = list(
-                dict.fromkeys(
-                    ref
-                    for ref in references
-                    if not re.fullmatch(
-                        r"\d+(?:GB|Go|TB|To)|(?:DDR|USB|HDMI|NVMe)\d+", ref, re.I
-                    )
+            reference = (
+                state.get("cart_selection", {}).get("reference") or selected.reference
+            )
+            # A cart variant is not necessarily its base product's model.
+            if selected.variant and not state.get("cart_selection", {}).get(
+                "reference"
+            ):
+                reference = None
+            if requested_fit and not reference:
+                return result | self.ask(
+                    state,
+                    "cart_model",
+                    "What is the exact model number? I need it to check what fits.",
+                    options=(captured[index],),
+                    field="spec_compatibility",
                 )
-            )
-            if requested_fit and len(references) != 1:
-                return result | {
-                    "reply": "What is the exact model number? I need it to check what fits."
-                }
-            attributes = ()
+            relation = None
             if requested_fit:
-                attributes = (
-                    AttributeConstraint(
-                        key="compatibility", operator="contains", value=references[0]
-                    ),
-                )
-                context["compatibility"] = (
-                    "Require an explicit match to model " + references[0]
+                relation = CompatibilityTarget(
+                    listing_id=retailer_listing_id(selected.url),
+                    listing_url=selected.url,
+                    variant=selected.variant,
+                    reference=reference,
+                    source="shopper_reference"
+                    if state.get("cart_selection", {}).get("reference")
+                    else "cart_reference",
+                    relationship="variant" if selected.variant else "model",
                 )
             try:
-                requirements = Requirements.model_validate(
-                    {
-                        "query": query,
-                        "subject": query,
-                        "require_in_stock": bool(intent.require_in_stock),
-                        "max_price_millimes": intent.max_price_millimes,
-                        "attributes": (*intent.attributes, *attributes),
-                        "preferences": intent.soft_attributes,
-                        "use_case": intent.use_case,
-                        "ranking": intent.preferences[0]
-                        if intent.preferences
-                        else "value",
-                    }
-                    | state.get("budget_limits", {})
+                requirements = merge_request(
+                    intent,
+                    remembered.get("wording", state["request"]["message"]),
+                    local=cart_product_request(
+                        normalize_budget_words(
+                            remembered.get("wording", state["request"]["message"])
+                        )
+                    ),
+                    limits=state.get("budget_limits", {}),
+                    extra={"compatibility_target": relation},
                 )
             except ValidationError:
                 return result | {
@@ -772,7 +984,6 @@ class Conversation:
             }
             return self.next_task(progressed) | {"completed_cases": completed}
         facts = state.get("facts", {}) | case_facts(case, current_decision=True)
-        response = render_response(case)
         if "tasks" in state and not state.get("comparison"):
             result["search_cases"] = completed
         if len(completed) > 1:
@@ -784,11 +995,11 @@ class Conversation:
                     item.requirements.subject or item.requirements.query or "Product"
                 )
                 if group["products"]:
-                    summary = shopping_summary(group)
+                    summary = shopping_summary(group, locale)
                 elif group["expired_matches"]:
-                    summary = "The price or availability check has expired. I need a fresh read."
+                    summary = say(locale, "stale")
                 else:
-                    summary = render_response(item).text
+                    summary = empty_answer(item, locale)
                 results.append(f"{label} · {summary}")
             products = [
                 product for group in groups for product in group["products"][:2]
@@ -804,6 +1015,7 @@ class Conversation:
                             selected,
                             intent.requested_field
                             or requested_field(state["request"]["message"]),
+                            locale,
                         ),
                     )
             return result | {
@@ -820,40 +1032,65 @@ class Conversation:
             }
         field = case.requirements.requested_field
         if facts.get("cart_item") and facts["products"]:
-            confirmed_fit = any(
-                attr.key == "compatibility" for attr in case.requirements.attributes
+            target = case.requirements.compatibility_target
+            selected_id = facts["products"][0]["id"]
+            confirmed_fit = target is not None and any(
+                finding.verdict == "pass"
+                and finding.listing_id == selected_id
+                and finding.compatibility_target == target
+                and facts["products"][0]["fresh"]
+                and any(
+                    fact["id"] in finding.evidence_ids
+                    for fact in facts["products"][0]["facts"]
+                )
+                for finding in case.findings
             )
             if confirmed_fit:
                 facts["compatibility"] = (
                     "The retailer lists the cart item's model as compatible."
                 )
-                text = f"I found an accessory whose listing confirms compatibility with {facts['cart_item']}."
+                text = say(
+                    locale,
+                    "fit",
+                    name=facts["products"][0]["name"],
+                    reference=target.reference,
+                    target=facts["cart_item"],
+                )
             else:
-                text = f"Here’s an accessory to consider for {facts['cart_item']}. I couldn't confirm the exact fit."
+                text = say(locale, "general_accessory", target=facts["cart_item"])
         elif facts["products"] and field:
             product = facts["products"][0]
-            value = display_value(product, field)
-            label = field_label(field)
-            text = (
-                f"I couldn't verify the current {label} for {product['name']}."
-                if value is None
-                else f"{product['name']} — {label}: {value}."
+            value = display_value(product, field, locale)
+            label = field_label(field, locale)
+            text = say(
+                locale,
+                "field_unknown" if value is None else "inspect",
+                label=label,
+                name=product["name"],
+                value=value,
             )
         elif facts["products"]:
-            text = shopping_summary(facts)
+            text = shopping_summary(facts, locale)
         elif facts["expired_matches"]:
-            text = "The price or availability check has expired. I need a fresh read before I can recommend a product."
+            text = say(locale, "stale")
         else:
-            text = response.text
+            text = empty_answer(case, locale)
             if case.stop_reason == "no_matching_offer":
-                related_only = bool(case.offers) and not any(
-                    offer_matches(case.requirements.query, offer)
+                contradictions = {
+                    check.listing_id
+                    for check in case.findings
+                    if check.field == "product_title" and check.verdict == "fail"
+                }
+                related_only = bool(case.offers) and all(
+                    offer.listing_id in contradictions
+                    or offer_identity(
+                        case.requirements.subject or case.requirements.query, offer
+                    )
+                    is False
                     for offer in case.offers
                 )
                 if related_only:
-                    text = "The search returned related items, but none sold the product you asked for."
-                elif case.requirements.max_price_millimes is not None:
-                    text = f"I found no matching listings within {format_budget(case.requirements.max_price_millimes)} on the pages I checked."
+                    text = say(locale, "related_only")
         return result | {
             "facts": facts,
             "completed_cases": completed,
@@ -893,17 +1130,17 @@ class Conversation:
         return {
             "reply": styled,
             "answer": {
-                "cards": [
-                    {
-                        "title": product["name"],
-                        "url": product["url"],
-                        "facts": product["facts"][:20],
-                    }
-                    for product in products
-                ]
+                "language": intent.language,
+                "decision": state.get("facts", {}).get("decision"),
+                "cards": project_cards(products),
             },
             "displayed": [
-                {"id": product["id"], "name": product["name"], "url": product["url"]}
+                {
+                    "id": product["id"],
+                    "name": product["name"],
+                    "url": product["url"],
+                    "reference": product["verified"].get("spec_reference"),
+                }
                 for product in products
             ]
             or state.get("prior_displayed", []),
@@ -922,19 +1159,44 @@ class Conversation:
             }
         return result
 
-    def start(self, request):
-        turn_id = uuid4().hex
-        state = self.graph.invoke(
-            {"request": request.model_dump(mode="json")}, self.config(turn_id)
-        )
-        return self.view(turn_id, state)
+    def start(self, request, *, legacy=False):
+        with self.turn_lock:
+            turn_id = uuid4().hex
+            if (
+                request.prior_turn_id
+                and not request.start_url
+                and not new_task(request.message)
+            ):
+                prior = self.graph.get_state(self.config(request.prior_turn_id)).values
+                if prior.get("question"):
+                    question = PendingQuestion.model_validate(prior["question"])
+                    if question.resolve(request.message) is not None:
+                        turn_id = uuid5(
+                            NAMESPACE_URL, "specialist-question:" + question.id
+                        ).hex
+                        saved = self.graph.get_state(self.config(turn_id)).values
+                        if saved:
+                            return self.view(turn_id, saved)
+            state = self.graph.invoke(
+                {"request": request.model_dump(mode="json"), "legacy": legacy},
+                self.config(turn_id),
+            )
+            return self.view(turn_id, state)
 
     def resume(self, turn_id, provided):
+        with self.turn_lock:
+            return self._resume(turn_id, provided)
+
+    def _resume(self, turn_id, provided):
         config = self.config(turn_id)
         snapshot = self.graph.get_state(config)
         if not snapshot.values:
             raise KeyError("Unknown turn")
         if not snapshot.values.get("pending"):
+            if provided.case_id and provided.case_id not in snapshot.values.get(
+                "completed_cases", []
+            ):
+                raise ValueError("This result refers to a different search item.")
             return self.view(turn_id, snapshot.values)
         if snapshot.values["pending"] != provided.kind:
             raise ValueError("This turn is awaiting a different action.")

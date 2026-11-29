@@ -7,6 +7,7 @@ from typing import Callable, Literal
 
 from pydantic import BaseModel, ConfigDict
 
+from .verifier import verified_case_view
 from .contracts import CaseView, Clarification, Offer, ProductField
 
 
@@ -86,7 +87,15 @@ class OllamaResponseWriter:
 def _verified_values(
     case: CaseView, offer: Offer
 ) -> dict[ProductField, int | str | bool]:
-    evidence = {item.id: item for item in offer.evidence}
+    evidence = {
+        item.id: item
+        for item in offer.evidence
+        if item.owner_listing_id == offer.listing_id
+        and item.owner_region
+        and item.source == "detail"
+        and item.observation_id == offer.detail_observation_id
+        and item.captured_at == offer.detail_observed_at
+    }
     values = {}
     for finding in case.findings:
         if finding.listing_id != offer.listing_id or finding.verdict != "pass":
@@ -165,6 +174,14 @@ def _opening(case: CaseView, count: int, style: ResponseStyle) -> str:
         if count == 1:
             return "I found one match that meets your requirements."
         return f"I found {count} matches that meet your requirements."
+    if case.stop_reason == "requires_fresh_verification":
+        return "I need a fresh listing read before I can confirm those results."
+    if case.stop_reason == "objective_unresolved":
+        return (
+            "I couldn't establish the cheapest option from verified comparable prices."
+            if case.requirements.ranking == "cheapest"
+            else "I couldn't establish which listing is closest to your budget."
+        )
     if case.status == "inconclusive":
         return _INCONCLUSIVE_EXPLANATIONS.get(
             case.stop_reason, "I couldn’t confirm a match from the pages I could check."
@@ -180,6 +197,7 @@ def render_response(
     case: CaseView, writer: StyleWriter | None = None
 ) -> RenderedResponse:
     """Present immutable case facts with optional model-selected wording and layout."""
+    case = verified_case_view(case)
     if isinstance(case.pending, Clarification):
         return RenderedResponse(case.pending.question, "plain")
     if case.status == "cancelled":

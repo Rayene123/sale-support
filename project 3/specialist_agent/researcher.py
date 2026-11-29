@@ -12,7 +12,7 @@ from .contracts import (
     Requirements,
     ResearchContext,
 )
-from .relevance import offer_identity
+from .relevance import offer_identity, plausible_identity
 from .verifier import check_requirement
 from .tunisianet import (
     BASE_URL,
@@ -54,7 +54,7 @@ def _targeted_query(requirements: Requirements, *, subject: bool = False) -> str
 def _candidate_rank(offer: Offer, requirements: Requirements) -> tuple:
     # Card evidence suggests where to look. A field with conflicting values is a gap.
     evidence = {}
-    for field in requirements.required_fields():
+    for field in requirements.required_fields() | requirements.decision_fields():
         values = {item.value for item in offer.evidence if item.field == field}
         if len(values) == 1:
             evidence[field] = values.pop()
@@ -175,9 +175,11 @@ class TunisianetResearcher:
                 return None
 
         by_id = {offer.listing_id: offer for offer in context.offers}
-        decisive_fields = context.requirements.required_fields() | {
-            context.requirements.requested_field
-        }
+        decisive_fields = (
+            context.requirements.required_fields()
+            | context.requirements.decision_fields()
+            | {context.requirements.requested_field}
+        )
         if context.requirements.category == "catalog":
             decisive_fields.add("price_millimes")
         rejected = {
@@ -274,6 +276,32 @@ class TunisianetResearcher:
             return PageIntent(
                 operation="browse", url=targeted, reason="refine_search_by_requirements"
             )
+        subject = context.requirements.subject or context.requirements.query
+        if (
+            subject
+            and context.requirements.category == "catalog"
+            and not inspected_ids
+            and not any(
+                attempt.request.reason == "inspect_unresolved_identity"
+                for attempt in attempts
+            )
+        ):
+            unresolved = next(
+                (
+                    offer
+                    for offer in pending_offers
+                    if offer_identity(subject, offer) is None
+                    and plausible_identity(subject, offer.title)
+                ),
+                None,
+            )
+            if unresolved:
+                return PageIntent(
+                    operation="inspect",
+                    url=unresolved.url,
+                    listing_id=unresolved.listing_id,
+                    reason="inspect_unresolved_identity",
+                )
         for url in reversed(context.next_pages):
             if page_target(url) == url and not listing_id(url) and url not in browsed:
                 return PageIntent(

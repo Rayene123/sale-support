@@ -117,13 +117,14 @@ def _rank_matches(offers, by_offer, matches, requirements):
         facts = confirmed[listing_id]
         price = facts.get("price_millimes")
         unknown_price = price is None
-        if requirements.ranking == "cheapest":
-            return (unknown_price, price or 0, facts.get("in_stock") is not True)
         preference_hits = sum(
             attribute_verdict(str(facts[pref.field]), pref.operator, pref.value) is True
             for pref in requirements.preferences
             if pref.field in facts
         )
+        stock_order = facts.get("in_stock") is not True
+        if requirements.ranking == "cheapest":
+            return (price, -preference_hits, stock_order, listing_id)
         price_order = (
             abs(price - requirements.max_price_millimes)
             if price is not None
@@ -136,6 +137,7 @@ def _rank_matches(offers, by_offer, matches, requirements):
             -preference_hits,
             unknown_price,
             price_order,
+            listing_id,
         )
 
     return sorted(matches, key=rank)
@@ -178,11 +180,28 @@ class _Stages:
         }
 
     def research(self, state: CaseState) -> Document:
+        requirements = _requirements(state)
+        decision_fields = requirements.decision_fields()
+        available = {
+            finding["listing_id"]
+            for finding in state["findings"]
+            if finding["field"] in decision_fields and finding["verdict"] == "pass"
+        }
+        has_unpriced = bool(decision_fields) and any(
+            finding["field"] == "product_title"
+            and finding["verdict"] == "pass"
+            and finding["listing_id"] not in available
+            for finding in state["findings"]
+        )
         if len(state["attempts"]) >= state["page_limit"]:
             return (
                 self.finish(state, "complete", "partial_verified")
                 if state["match_ids"]
-                else self.finish(state, "inconclusive", "page_budget_exhausted")
+                else self.finish(
+                    state,
+                    "inconclusive",
+                    "objective_unresolved" if has_unpriced else "page_budget_exhausted",
+                )
             )
         context = ResearchContext(
             requirements=_requirements(state),
@@ -203,11 +222,15 @@ class _Stages:
                 return self.finish(
                     state,
                     "complete",
-                    "partial_verified" if incomplete_reads else "verified_match",
+                    "partial_verified"
+                    if incomplete_reads or has_unpriced
+                    else "verified_match",
                 )
             if not context.attempts:
                 return self.finish(state, "inconclusive", "no_supported_catalog_route")
-            required = context.requirements.required_fields()
+            if has_unpriced:
+                return self.finish(state, "inconclusive", "objective_unresolved")
+            required = context.requirements.required_fields() | decision_fields
             unknown = {
                 f.listing_id
                 for f in context.findings
@@ -388,7 +411,7 @@ class _Stages:
         requirements = _requirements(state)
         offers = tuple(Offer.model_validate(raw) for raw in state["offers"])
         findings = self.verifier(requirements, offers)
-        required = requirements.required_fields()
+        required = requirements.required_fields() | requirements.decision_fields()
         by_offer: dict[str, dict[str, Finding]] = {
             offer.listing_id: {} for offer in offers
         }

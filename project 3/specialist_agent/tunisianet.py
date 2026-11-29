@@ -154,21 +154,29 @@ def _availability(text: str) -> str | None:
     return None
 
 
-def _spec_texts(region: Tag) -> list[str]:
+def _spec_texts(region: Tag, owned) -> list[str]:
     snippets = []
     for row in region.select(
         "#description table tr, #product-details table tr, .product-features table tr"
     ):
         cells = row.find_all(("th", "td"), recursive=False)
-        if len(cells) == 2:
+        if len(cells) == 2 and owned(
+            row, "#description, #product-details, .product-features, .tabs"
+        ):
             snippets.append(f"{_text(cells[0])} : {_text(cells[1])}")
     for term in region.select(".product-features dt"):
         value = term.find_next_sibling("dd")
-        if value is not None:
+        if value is not None and owned(
+            term, ".product-features, #product-details, .tabs"
+        ):
             snippets.append(f"{_text(term)} : {_text(value)}")
     for description in region.select(
         "[id^='product-description-short'], [itemprop='description']"
     ):
+        if not owned(
+            description, "[id^='product-description-short'], .product-information"
+        ):
+            continue
         snippets.extend(re.split(r"\s+[-–—]\s+|\s*[\r\n]+\s*", _text(description)))
     return snippets
 
@@ -181,14 +189,48 @@ def _offer(
     observation: PageObservation,
     *,
     detail: bool,
+    scoped: bool = False,
 ) -> Offer:
     evidence: dict[str, Evidence] = {}
     source = "detail" if detail else "listing"
 
-    def add(field: str, value: int | str | bool | None, excerpt: str) -> None:
-        if value is None:
+    def owned(node: Tag, blocks: str) -> bool:
+        if not detail:
+            return True
+        # Both flat and structured layouts require an explicit primary field
+        # block, a direct property, or the same identity on the owning region.
+        if scoped and any(
+            ancestor is not region
+            and ancestor.get("data-id-product") == product_id
+            and ancestor.get("data-id-product-attribute")
+            == region.get("data-id-product-attribute")
+            for ancestor in node.parents
+            if isinstance(ancestor, Tag)
+        ):
+            return True
+        return node.parent is region or any(
+            ancestor.parent is region and ancestor.css.match(blocks)
+            for ancestor in node.parents
+            if isinstance(ancestor, Tag)
+        )
+
+    variant = region.get("data-id-product-attribute")
+    variant = str(variant) if variant and str(variant) != "0" else None
+
+    def add(
+        field: str,
+        value: int | str | bool | None,
+        excerpt: str,
+        block: str = "specifications",
+        *,
+        basis=None,
+    ) -> None:
+        if value is None or (
+            observation.historical
+            and field in {"price_millimes", "in_stock", "availability"}
+        ):
             return
-        identity = f"{product_id}|{source}|{observation.action_id}|{observation.captured_at.isoformat()}|{field}|{value}|{excerpt}"
+        identity = f"{product_id}|{variant}|{source}|{block}|{observation.action_id}|{observation.captured_at.isoformat()}|{field}|{value}|{excerpt}"
         evidence_id = sha256(identity.encode("utf-8")).hexdigest()[:24]
         evidence[evidence_id] = Evidence(
             id=evidence_id,
@@ -199,6 +241,10 @@ def _offer(
             captured_at=observation.captured_at,
             source=source,
             observation_id=observation.action_id,
+            owner_listing_id=product_id,
+            owner_region=block,
+            variant_id=variant,
+            price_basis=basis,
         )
 
     price_rules = (
@@ -207,15 +253,53 @@ def _offer(
         else ".product-price-and-shipping [itemprop='price'], .product-price-and-shipping .price, .current-price .price"
     )
     for price in region.select(price_rules):
+        if not owned(
+            price,
+            ".current-price, .product-prices, .product-information, .product-price-and-shipping",
+        ):
+            continue
         text = _text(price)
-        if text:
-            add("price_millimes", _price(text), text)
-        if _price(text) is None and price.get("content"):
+        price_context = " ".join(
+            [
+                text,
+                *(
+                    str(node.get("class", "")) + " " + str(node.get("id", ""))
+                    for node in (price, *price.parents)
+                    if node is not region
+                ),
+            ]
+        )
+        if re.search(
+            r"mensualit|monthly|installment|par mois|échéance|/mois|credit-price|unit-price",
+            price_context,
+            re.I,
+        ):
+            continue
+        basis = (
+            "variant"
+            if variant
+            else "pack"
+            if re.search(
+                r"\b(?:lot|pack)\s+(?:de\s+)?\d+\b|(?:per pack|par lot)",
+                title + " " + price_context,
+                re.I,
+            )
+            else "listing"
+        )
+        amount = _price(text) if re.search(r"(?:TND|DT)$", text, re.I) else None
+        if amount is None and price.get("content") and not text:
             label = f"{price['content']} TND"
-            add("price_millimes", _price(label), label)
+            add("price_millimes", _price(label), label, "purchase", basis=basis)
+        elif amount is not None:
+            add("price_millimes", amount, text, "purchase", basis=basis)
     for stock in region.select(
         "#stock_availability, #product-availability, [itemprop='availability']"
     ):
+        if not owned(
+            stock,
+            "#stock_availability, #product-availability, .product-add-to-cart, .product-actions, .product-information",
+        ):
+            continue
         text = _text(stock)
         status = _availability(text)
         if status is None:
@@ -229,10 +313,10 @@ def _offer(
                 )
             text = text or marker
         if status is not None:
-            add("availability", status, text)
-            add("in_stock", status == "in_stock", text)
+            add("availability", status, text, "availability")
+            add("in_stock", status == "in_stock", text, "availability")
 
-    specs = list(dict.fromkeys(_spec_texts(region)))[:160]
+    specs = list(dict.fromkeys(_spec_texts(region, owned)))[:160]
     references = set()
     for snippet in specs:
         if fact := labeled_fact(snippet):
@@ -245,14 +329,21 @@ def _offer(
         ("brand", "[itemprop='brand'] [itemprop='name'], [itemprop='brand'][content]"),
     ):
         for node in region.select(selector):
+            if not owned(
+                node,
+                ".product-reference, .product-information, #product-details, .product-manufacturer",
+            ):
+                continue
             value = _text(node) or str(node.get("content", ""))
             if value:
                 add(f"spec_{label}", value, value)
                 if label == "reference":
                     references.add(value)
+    if detail and (kind := region.get("data-product-type")):
+        add("spec_product_type", str(kind), str(kind), "primary_entity")
     if detail:
         identity = "\n".join([title, *sorted(references)])
-        add("product_title", identity, title)
+        add("product_title", identity, title, "primary_heading")
 
     for field, label in (
         _SPEC_LABELS.items() if "/disques-ssd/" in urlsplit(url).path else ()
@@ -281,22 +372,6 @@ def _offer(
 def _parse_detail(
     soup: BeautifulSoup, target: str, observation: PageObservation
 ) -> PageRead:
-    page = soup.select_one("main") or soup
-    excluded = (
-        "article[data-id-product], .product-miniature, .product-accessories, "
-        ".related-products, .crossselling, .featured-products"
-    )
-    secondary = {id(node) for node in page.select(excluded)}
-    heading = next(
-        (
-            node
-            for node in page.select("h1[itemprop='name'], h1.product-head1")
-            if not any(id(parent) in secondary for parent in node.parents)
-        ),
-        None,
-    )
-    if heading is None or not (title := _text(heading)):
-        return PageRead(outcome="unsupported_page")
     product_id = listing_id(target)
     canonical = soup.select_one("link[rel='canonical'][href]")
     if canonical is not None:
@@ -304,31 +379,93 @@ def _parse_detail(
         if actual is None or listing_id(actual) != product_id:
             return PageRead(outcome="unsupported_page")
         target = actual
-    # Search results, recommendations and embedded product cards must never
-    # contribute a price or stock marker to the primary product.
-    product_regions = page.select("[itemtype$='/Product'], [data-id-product]")
-    ancestors = {id(parent) for parent in heading.parents}
-    root = next(
-        (
-            node
-            for node in product_regions
-            if id(node) in ancestors
-            and (
-                node.get("itemtype", "").endswith("/Product")
-                or str(node.get("data-id-product")) == product_id
-            )
-        ),
-        page,
+    page = soup.select_one("#main") or soup.select_one("main")
+    if page is None:
+        return PageRead(outcome="unsupported_page")
+    secondary = (
+        "aside, article, .product-miniature, .product-accessories, .related-products, "
+        ".crossselling, .featured-products, .product-variants, [itemprop='isRelatedTo'], [itemprop='isAccessoryOrSparePartFor']"
     )
-    for node in root.select(excluded + ", [itemtype$='/Product'], [data-id-product]"):
-        if node.parent is None or id(node) in ancestors:
+    headings = [
+        node
+        for node in page.select("h1[itemprop='name'], h1.product-head1")
+        if not any(
+            parent.css.match(secondary)
+            and not parent.css.match("[data-id-product], [itemtype$='/Product']")
+            for parent in node.parents
+        )
+    ]
+    if len(headings) != 1 or not (title := _text(headings[0])):
+        return PageRead(outcome="unsupported_page")
+    heading = headings[0]
+    lineage = [node for node in heading.parents if isinstance(node, Tag)]
+    entities = [
+        node
+        for node in lineage
+        if node.css.match("[itemtype$='/Product'], [data-id-product]")
+    ]
+    if any(
+        node.has_attr("data-id-product") and str(node["data-id-product"]) != product_id
+        for node in entities
+    ):
+        return PageRead(outcome="unsupported_page")
+    entity = next(
+        (node for node in entities if node.has_attr("data-id-product") or canonical),
+        None,
+    )
+    root = entity or heading.parent
+    if root is None:
+        return PageRead(outcome="unsupported_page")
+    # Preserve living references to the heading and review siblings only in the
+    # selected product. Generic wrappers may contain their own product headings.
+    protected = {id(node) for node in (heading, *lineage)}
+    for node in root.select(
+        secondary
+        + ", [itemtype$='/Product'], [data-id-product], [data-id-product-attribute], [itemtype$='/Offer']"
+    ):
+        if node is root or node.parent is None or id(node) in protected:
             continue
-        if node.get("data-id-product") == product_id and id(node) not in secondary:
+        explicit = node.get("data-id-product")
+        if explicit == product_id and not node.css.match(secondary):
+            if not node.has_attr("data-id-product-attribute") or node.get(
+                "data-id-product-attribute"
+            ) == root.get("data-id-product-attribute"):
+                continue
+        if (
+            node.css.match("[itemtype$='/Offer']")
+            and node.css.match(".product-prices")
+            and node.parent is root
+        ):
             continue
         node.decompose()
+    for node in root.select("h1, h2, h3"):
+        container = node.parent
+        if (
+            id(node) in protected
+            or container is root
+            or container is None
+            or id(container) in protected
+        ):
+            continue
+        if any(
+            ancestor.css.match("#description, #product-details, .product-features")
+            for ancestor in node.parents
+        ):
+            continue
+        container.decompose()
     return PageRead(
         outcome="parsed",
-        offers=(_offer(root, title, target, product_id, observation, detail=True),),
+        offers=(
+            _offer(
+                root,
+                title,
+                target,
+                product_id,
+                observation,
+                detail=True,
+                scoped=entity is not None,
+            ),
+        ),
     )
 
 

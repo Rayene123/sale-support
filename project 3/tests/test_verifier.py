@@ -7,6 +7,7 @@ from specialist_agent.contracts import Evidence, Offer, PageObservation, Require
 from specialist_agent.fixture_demo import FIXTURES, PIONEER, ZENITH
 from specialist_agent.researcher import DEFAULT_CATALOG
 from specialist_agent.tunisianet import parse_page
+from specialist_agent.tunisianet import listing_id
 from specialist_agent.verifier import SSDVerifier
 
 NOW = datetime(2026, 11, 26, 12, tzinfo=timezone.utc)
@@ -37,6 +38,8 @@ def captured(fields, *, source="detail", url=ZENITH, at=NOW, token="capture"):
             url=url,
             captured_at=at,
             observation_id=token,
+            owner_listing_id=listing_id(url),
+            owner_region="fixture",
         )
         for index, (field, value) in enumerate(fields.items())
     )

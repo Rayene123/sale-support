@@ -133,8 +133,8 @@ async function runStep(caseId) {
   for (const [url, item] of recentDetails) {
     if (now - item.at > 15000) recentDetails.delete(url);
   }
-  const fresh = action.reason === "inspect_fresh_listing" || action.operation === "recheck";
-  const reuse = action.operation === "inspect" && !fresh &&
+  const fresh = action.operation !== "browse";
+  const reuse = action.operation === "inspect" && action.reason !== "inspect_fresh_listing" &&
     action.reason !== "inspect_current_page" && !action.reason.startsWith("retry_");
   function load(url) {
     const canReuse = reuse;
@@ -156,8 +156,7 @@ async function runStep(caseId) {
     }
     return item;
   }
-  const read = (reuse && cache.get(action.url)?.result) ||
-    (action.reason === "inspect_current_page" ? capture(action.url, "catalog", true) : load(action.url).result);
+  const read = (reuse && cache.get(action.url)?.result) || load(action.url).result;
   for (const url of current.prefetch_urls || []) {
     if (!cache.has(url)) load(url);
   }

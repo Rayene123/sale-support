@@ -1,11 +1,13 @@
 """Verify catalog constraints against the latest detail evidence for the exact listing."""
 
+import re
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import get_args
 
 from .attributes import attribute_verdict, quantities, words
 from .contracts import (
+    CaseView,
     Evidence,
     Finding,
     FormFactor,
@@ -42,18 +44,41 @@ def _valid_value(field: ProductField, value: object) -> bool:
     return isinstance(value, str) and value in allowed
 
 
+def lists_exact_target(value: str, reference: str) -> bool:
+    # Keep hyphens and variant suffixes significant. An exclusion or an
+    # ambiguous explanatory phrase is insufficient to establish exact fit.
+    if re.search(
+        r"\b(?:not|no|except|excluding|exclus|sauf|sans|sauf pour|non|incompatible)\b",
+        value,
+        re.I,
+    ):
+        return False
+    parts = re.split(r"\s*[,;/|]\s*", value.strip())
+    prefix = r"(?:(?:compatible (?:avec|with)|fits?|models?|modèles?)\s*[: ]\s*)?"
+    return any(
+        re.fullmatch(prefix + re.escape(reference.strip()), part.strip(), re.I)
+        for part in parts
+    )
+
+
 def check_requirement(
     requirements: Requirements,
     field: ProductField,
     value: int | str | bool,
     *,
     url: str = "",
+    brands=(),
+    designations=(),
 ) -> tuple[bool | None, str]:
     """Compare an already normalized value with the user's constraint."""
     if field == "product_title":
         parts = str(value).split("\n")
         result = identity_verdict(
-            requirements.subject or requirements.query, parts[0], parts[1:]
+            requirements.subject or requirements.query,
+            parts[0],
+            parts[1:],
+            brands,
+            designations,
         )
         return (
             result,
@@ -62,6 +87,13 @@ def check_requirement(
             else "product_query_mismatch",
         )
     if field.startswith("spec_"):
+        target = requirements.compatibility_target
+        if (
+            field == "spec_compatibility"
+            and target
+            and not lists_exact_target(str(value), target.reference)
+        ):
+            return None, "exact_compatibility_unverified"
         comparisons = [
             attribute_verdict(value, constraint.operator, constraint.value)
             for constraint in requirements.attributes
@@ -76,7 +108,9 @@ def check_requirement(
         return True, "detail_verified"
     if field == "price_millimes":
         low, high = requirements.min_price_millimes, requirements.max_price_millimes
-        if low is not None and value < low:
+        if low is not None and (
+            value < low or (value == low and requirements.min_price_exclusive)
+        ):
             return False, "below_budget"
         if high is not None and (
             value > high or (value == high and requirements.max_price_exclusive)
@@ -138,7 +172,10 @@ class CatalogVerifier:
             detail = tuple(
                 item
                 for item in offer.evidence
-                if item.source == "detail" and listing_id(item.url) == offer.listing_id
+                if item.source == "detail"
+                and listing_id(item.url) == offer.listing_id
+                and item.owner_listing_id == offer.listing_id
+                and item.owner_region
             )
             # Earlier saved cases can recover the timestamp from their evidence.
             latest = offer.detail_observed_at
@@ -153,7 +190,7 @@ class CatalogVerifier:
                     or item.observation_id == offer.detail_observation_id
                 )
             )
-            fields = set(required)
+            fields = required | requirements.decision_fields()
             if requirements.requested_field:
                 fields.add(requirements.requested_field)
             if requirements.category == "catalog":
@@ -191,6 +228,8 @@ class CatalogVerifier:
                 next_check="detail",
             )
         current = tuple(item for item in snapshot if item.field == field)
+        if field in requirements.decision_fields():
+            current = tuple(item for item in current if item.price_basis == "listing")
         cited = tuple(dict.fromkeys(item.id for item in current))
         if captured_at > now:
             return Finding(
@@ -200,7 +239,11 @@ class CatalogVerifier:
                 evidence_ids=cited,
                 next_check="recheck",
             )
-        if field in _VOLATILE and now - captured_at > self._offer_max_age:
+        if (
+            field in _VOLATILE
+            or field == "spec_compatibility"
+            and requirements.compatibility_target
+        ) and now - captured_at > self._offer_max_age:
             return Finding(
                 **bound,
                 verdict="unknown",
@@ -260,13 +303,26 @@ class CatalogVerifier:
                     next_check="recheck",
                 )
         passes, failure_reason = check_requirement(
-            requirements, field, current[0].value, url=offer.url
+            requirements,
+            field,
+            current[0].value,
+            url=offer.url,
+            brands=tuple(
+                item.value
+                for item in snapshot
+                if item.field == "spec_brand" and isinstance(item.value, str)
+            ),
+            designations=tuple(
+                item.value
+                for item in snapshot
+                if item.field == "spec_product_type" and isinstance(item.value, str)
+            ),
         )
         if passes is None:
             return Finding(
                 **bound,
                 verdict="unknown",
-                reason="attribute_value_ambiguous",
+                reason=failure_reason,
                 evidence_ids=cited,
             )
         return Finding(
@@ -274,7 +330,36 @@ class CatalogVerifier:
             verdict="pass" if passes else "fail",
             reason="detail_verified" if passes else failure_reason,
             evidence_ids=cited,
+            compatibility_target=requirements.compatibility_target
+            if passes and field == "spec_compatibility"
+            else None,
         )
+
+
+def verified_case_view(case: CaseView) -> CaseView:
+    """Project saved matches under current proof rules without rewriting history."""
+    if not case.match_ids:
+        return case
+    candidates = tuple(
+        offer for offer in case.offers if offer.listing_id in case.match_ids
+    )
+    current = CatalogVerifier()(case.requirements, candidates)
+    required = case.requirements.required_fields() | case.requirements.decision_fields()
+    shown = tuple(
+        key
+        for key in case.match_ids
+        if required
+        <= {f.field for f in current if f.listing_id == key and f.verdict == "pass"}
+    )
+    findings = (
+        tuple(f for f in case.findings if f.listing_id not in case.match_ids) + current
+    )
+    updates = {"match_ids": shown, "findings": findings}
+    if not shown and not case.pending and case.status == "complete":
+        updates.update(status="inconclusive", stop_reason="requires_fresh_verification")
+    elif len(shown) < len(case.match_ids) and case.status == "complete":
+        updates["stop_reason"] = "partial_verified"
+    return case.model_copy(update=updates)
 
 
 # Import compatibility for the original SSD benchmark and fixtures.

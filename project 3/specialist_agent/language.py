@@ -262,12 +262,6 @@ def normalize_budget_words(text: str) -> str:
             a, b = tuple(_WRITTEN_EN.sub(_word_amount, part) for part in match.groups())
             text = text[: match.start()] + f"between {a} and {b}" + text[match.end() :]
         text = _WRITTEN_EN.sub(_word_amount, text)
-    text = re.sub(
-        r"(?<![\w.])(\d{1,3})k(?=\s*(?:tnd|dt|dinars?)\b|[.!?]?\s*$)",
-        lambda m: str(int(m[1]) * 1000),
-        text,
-        flags=re.I,
-    )
     return re.sub(
         r"\b(?:(?:that|which)(?:['’]s|\s+(?:is|are))|that costs?|which costs?)\s+"
         r"(?=(?:under|below|at most|up to|less than)\b)",
@@ -285,7 +279,7 @@ def fallback_intent(message: str, previous: bool) -> str | None:
         return "clarify"
     if re.search(r"\b(cart|basket|panier)\b", text):
         if re.search(
-            r"\b(goes?|along|compatible|complement\w*|accessor\w*|add|ajouter|avec)\b",
+            r"\b(goes?|along|fits?|works? with|compatible|complement\w*|accessor\w*|add|ajouter|avec)\b",
             text,
         ):
             return "complements"

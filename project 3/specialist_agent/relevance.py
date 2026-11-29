@@ -77,81 +77,114 @@ def product_type(query: str) -> str | None:
     return _type(_tokens(_RELATED.split(words(query), maxsplit=1)[0]))
 
 
-def identity_verdict(query: str | None, title: str, references=()) -> bool | None:
-    """Use primary product evidence. Weak or missing evidence is unresolved."""
+def identity_verdict(
+    query: str | None, title: str, references=(), brands=(), designations=()
+) -> bool | None:
+    """Confirm a primary designation, or leave weaker associations unresolved."""
     if not query:
         return True
     wanted = _tokens(query)
     if not wanted:
         return None
     reference_key = "".join(words(query).split())
-    exact_ref_query = bool(
-        re.fullmatch(r"[a-z0-9][a-z0-9 -]{3,30}", query, re.I)
-        and re.search(r"[a-z]\d|\d[a-z]", query, re.I)
-    )
-    if any(char.isdigit() for char in reference_key):
-        if any(reference_key == "".join(words(ref).split()) for ref in references):
-            return True
+    if any(char.isdigit() for char in reference_key) and any(
+        reference_key == "".join(words(ref).split()) for ref in references
+    ):
+        return True
 
+    bundle = r"\b(?:bundle|pack|lot|ensemble)\b"
+    if (
+        re.search(bundle, words(title)) or re.search(r"\s\+\s", title)
+    ) and not re.search(bundle, words(query)):
+        return None
     primary_title = _RELATED.split(words(title), maxsplit=1)[0]
     primary = _tokens(primary_title)
-    if not primary:
-        return None
-    wanted_type, title_type = product_type(query), _type(primary)
-    if wanted_type:
-        if title_type and title_type != wanted_type:
-            return False
-        if not title_type:
-            return None
-        if title_type not in primary[:2]:
-            return None
-        if _compact(wanted_type, query):
-            if not _compact(wanted_type, primary_title):
-                return False
-            wanted = [
-                token
-                for token in wanted
-                if token not in {"mini", "compact", "miniature"}
-            ]
-        # Compatibility text may describe the target of an explicitly requested
-        # accessory, but it cannot make the accessory into the target device.
-        seen = _tokens(title) if wanted_type in _PART_HEADS else primary
-        return True if set(wanted) <= set(seen) else None
-
-    if primary[0] in _PART_HEADS and primary[0] not in wanted:
+    wanted_type = product_type(query)
+    compact = _compact(wanted_type, query)
+    if compact and not _compact(wanted_type, primary_title):
         return False
-    if not set(wanted) <= set(primary):
-        return None if exact_ref_query or not title_type else False
-    if primary[0] in wanted or _phrase_in(wanted, primary[1 : 1 + len(wanted)]):
+    if compact:
+        wanted = [
+            token for token in wanted if token not in {"mini", "compact", "miniature"}
+        ]
+        if primary[:1] in (["mini"], ["compact"], ["miniature"]):
+            primary = primary[1:]
+    if not primary or not wanted:
+        return None
+    # Only a retailer-identified brand may precede the primary designation.
+    brand = next(
+        (
+            prefix
+            for name in brands
+            if (prefix := _tokens(name)) and primary[: len(prefix)] == prefix
+        ),
+        None,
+    )
+    title_tokens = primary[len(brand) :] if brand else primary
+    if brand and wanted[: len(brand)] == brand:
+        wanted = wanted[len(brand) :]
+    if not title_tokens or not wanted:
+        return None
+    head = title_tokens[0]
+    # When the shopper names a reference it may be printed only in the details.
+    lookup = len(wanted) <= 3 and bool(
+        re.search(r"[a-z]\d|\d[a-z]", reference_key, re.I)
+    )
+    if head in (_TYPES | _PART_HEADS) and head != wanted[0] and wanted_type != head:
+        return None if lookup else False
+    if wanted[0] in _PART_HEADS and head == wanted[0]:
+        return True if set(wanted) <= set(_tokens(title)) else None
+    if wanted_type and wanted[0] == wanted_type and head == wanted_type:
+        return True if set(wanted) <= set(title_tokens) else None
+    if title_tokens[: len(wanted)] == wanted:
         return True
-    if any(char.isdigit() for char in reference_key) and _phrase_in(wanted, primary):
+    if any(_tokens(value) == wanted for value in designations):
         return True
     return None
 
 
 def product_matches(
-    query: str | None, title: str, url: str = "", references=()
+    query: str | None, title: str, url: str = "", references=(), *, brands=()
 ) -> bool:
-    # Preserve the public helper signature for archived call sites. A URL
-    # category is a retrieval hint, never evidence of the primary product.
-    return identity_verdict(query, title, references) is True
+    return identity_verdict(query, title, references, brands) is True
+
+
+def plausible_identity(subject: str, title: str) -> bool:
+    wanted = _tokens(subject)
+    return bool(
+        set(wanted) & set(_tokens(title))
+        or re.search(r"[a-z]\d|\d[a-z]", "".join(wanted), re.I)
+    )
 
 
 def offer_identity(
     query: str | None, offer: Offer, *, detail_only: bool = False
 ) -> bool | None:
-    references = [
-        item.value
-        for item in offer.evidence
-        if item.field == "spec_reference"
-        and isinstance(item.value, str)
-        and (
-            not detail_only
-            or item.source == "detail"
-            and item.captured_at == offer.detail_observed_at
+    def values(field):
+        return tuple(
+            item.value
+            for item in offer.evidence
+            if item.field == field
+            and isinstance(item.value, str)
+            and item.owner_listing_id == offer.listing_id
+            and item.owner_region
+            and (
+                not detail_only
+                or (
+                    item.source == "detail"
+                    and item.captured_at == offer.detail_observed_at
+                    and item.observation_id == offer.detail_observation_id
+                )
+            )
         )
-    ]
-    return identity_verdict(query, offer.title, references)
+
+    return identity_verdict(
+        query,
+        offer.title,
+        values("spec_reference"),
+        values("spec_brand"),
+        values("spec_product_type"),
+    )
 
 
 def offer_matches(

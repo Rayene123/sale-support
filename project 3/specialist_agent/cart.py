@@ -29,6 +29,7 @@ class CartItem(Contract):
     unit_price: str | None = None
     line_total: str | None = None
     variant: str | None = None
+    reference: str | None = None
 
 
 class CartSnapshot(Contract):
@@ -39,7 +40,14 @@ class CartSnapshot(Contract):
     checkout_url: Literal[CHECKOUT_URL] | None = None
 
     def fingerprint(self) -> str:
-        return sha256(self.model_dump_json().encode()).hexdigest()
+        item_fields = {
+            index: {"reference"}
+            for index, item in enumerate(self.items)
+            if item.reference is None
+        }
+        return sha256(
+            self.model_dump_json(exclude={"items": item_fields}).encode()
+        ).hexdigest()
 
     @property
     def checkout_ready(self) -> bool:
@@ -83,9 +91,16 @@ def parse_cart(html: str) -> CartSnapshot:
                 ".product-line-info .label + .value, .product-line-info.attributes"
             )
         ]
+        references = {
+            str(node.get("content") or node.get_text(" ", strip=True)).strip()
+            for node in row.select(
+                ".product-line-info [itemprop='sku'], .product-line-info [itemprop='mpn']"
+            )
+        } - {""}
         items.append(
             CartItem(
                 name=name,
+                reference=next(iter(references)) if len(references) == 1 else None,
                 url=url,
                 quantity=int(raw_quantity),
                 unit_price=text(row, ".current-price .price"),

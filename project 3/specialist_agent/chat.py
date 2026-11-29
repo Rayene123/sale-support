@@ -4,15 +4,18 @@ import re
 from decimal import Decimal
 
 from .attributes import key_for, words
-from .contracts import AttributeConstraint, CaseView, Requirements
+from .contracts import AttributeConstraint, CaseView
 from .money import AmbiguousBudget, budget_edit, extract_budget
+from .request_merge import (
+    RequestChange,
+    STOCK,
+    cleared_attribute,
+    separate_context,
+    stock_change,
+)
 from .tunisianet import listing_id, page_target
 
 _NUMBER = r"\d{1,6}(?:[.,]\d{1,3})?"
-_STOCK = re.compile(
-    r"\b(?:include out of stock|out of stock is fine|any stock|même en rupture|in stock(?: only)?|en stock|disponible)\b",
-    re.I,
-)
 _CART = re.compile(
     r"^(?:(?:what(?:['’]s| is)|show|check|see|open|review|affiche|ouvre|voir)\s+(?:me\s+)?(?:in\s+)?"
     r"(?:my|the|mon|le)\s+)?(?:cart|panier|basket)\s*[?.!]*$",
@@ -20,7 +23,7 @@ _CART = re.compile(
 )
 _PREFIX = re.compile(
     r"^(?:(?:(?:please|can you|could you)\s+)?(?:find(?: me)?(?: the best)?|(?:can|could) i (?:get|buy|find)|look(?:ing)? for|search(?: for)?|show me|i (?:need|want|am looking for)|i['’]m looking for|do you have|"
-    r"je (?:veux|cherche|voudrais)|cherche(?:-moi)?|trouve(?:-moi)?|montre-moi)\s+)"
+    r"أبحث عن|أريد|ابحث عن|نحب|je (?:veux|cherche|voudrais)|cherche(?:-moi)?|trouve(?:-moi)?|montre-moi)\s+)"
     r"(?:(?:a|an|some|the|un|une|des|du|le|la)\s+)?",
     re.I,
 )
@@ -57,6 +60,10 @@ _QUICK_SPECS = (
 _MIN = r"at least|min(?:imum)?|au moins"
 _MAX = r"at most|up to|under|less than|moins de|au plus"
 _TRANSLATIONS = {
+    "غلاية(?: ماء)?": "bouilloire",
+    "حاسوب محمول": "pc portable",
+    "طابعة": "imprimante",
+    "ثلاجة": "réfrigérateur",
     "monitors?": "écran",
     "laptops?|ordinateurs? portables?|notebooks?": "pc portable",
     "phones?|smartphones?": "smartphone",
@@ -172,8 +179,7 @@ def parse_turn(
         and not re.search(r"\b(?:a|an|un|une)\s+\w", message, re.I)
     ):
         message = ""
-    stock = _STOCK.search(message)
-    updates = {}
+    updates = stock_change(message)
     ranking = re.compile(
         r"\b(?:cheapest|least expensive|lowest(?:-priced| price)|moins cher(?:e)?)\b",
         re.I,
@@ -188,15 +194,12 @@ def parse_turn(
     if near_ceiling.search(message):
         updates["ranking"] = "near_budget"
         message = near_ceiling.sub(" ", message)
-    if stock:
-        updates["require_in_stock"] = words(stock[0]) in {
-            "in stock",
-            "in stock only",
-            "en stock",
-            "disponible",
-        }
-        message = _STOCK.sub(" ", message)
     base = previous.requirements if previous else None
+    if base and (cleared := cleared_attribute(message)):
+        return {
+            "requirements": RequestChange(clear_attributes=(cleared,)).apply(base),
+            "start_url": previous.start_url,
+        }
     try:
         revised = (
             budget_edit(message, base.max_price_millimes)
@@ -204,10 +207,11 @@ def parse_turn(
             else None
         )
         if revised is not None:
-            saved = base.model_dump()
-            saved.update(max_price_millimes=revised, max_price_exclusive=False)
+            change = RequestChange(
+                max_price_millimes=revised, max_price_exclusive=False
+            )
             return {
-                "requirements": Requirements.model_validate(saved),
+                "requirements": change.apply(base),
                 "start_url": previous.start_url,
             }
         message, limits = extract_budget(message)
@@ -215,6 +219,9 @@ def parse_turn(
         return {
             "reply": "What is your budget in DT? Please enter the amount in digits, such as 2000 DT."
         }
+    message, context = separate_context(message) if not start_url else (message, {})
+    updates.update(context)
+    message = STOCK.sub(" ", message)
     updates.update(limits)
     if "max_price_millimes" in limits:
         updates.setdefault("max_price_exclusive", False)
@@ -325,27 +332,15 @@ def parse_turn(
     if (not query or not words(query)) and not start_url:
         return {"reply": "What product should I look for on Tunisianet?"}
 
-    saved = base.model_dump() if followup else {}
-    changed_keys = {attr.key for attr in attributes}
-    prior_attributes = (
-        tuple(attr for attr in base.attributes if attr.key not in changed_keys)
-        if followup
-        else ()
-    )
-    constraints = (*prior_attributes, *attributes)
-    if len(constraints) > 12:
-        return {
-            "reply": "Please narrow your request to twelve product requirements or fewer."
-        }
-    requirements = Requirements.model_validate(
-        {"require_in_stock": False}
-        | saved
-        | updates
-        | {
-            "category": "catalog",
-            "query": query or None,
-            "subject": query or None,
-            "attributes": constraints,
-        }
-    )
+    values = updates | {"query": query or None}
+    if not followup or query != base.query:
+        values["subject"] = query or None
+    if attributes:
+        values["attributes"] = attributes
+    try:
+        requirements = RequestChange.model_validate(values).apply(
+            base if followup else None
+        )
+    except ValueError:
+        return {"reply": "Could you confirm your product requirements and price range?"}
     return {"requirements": requirements, "start_url": start_url}

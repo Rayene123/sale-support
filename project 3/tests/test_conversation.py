@@ -51,7 +51,7 @@ def test_ordinary_budget_requests_work_when_model_is_offline(phrase, query, budg
 
 
 def test_cart_recommendations_read_live_cart_before_search_and_record_trace():
-    phrase = "Find an in-stock black laptop bag for my cart item under 50 DT"
+    phrase = "Find the cheapest in-stock black laptop bag for my cart item under 50 DT"
 
     class AccessoryLanguage:
         def interpret(self, message, context):
@@ -117,7 +117,9 @@ class FakeLanguage:
 
 def test_model_translation_is_budget_checked_and_reply_uses_ranked_verified_facts():
     with open_bridge(":memory:", language=FakeLanguage()) as bridge:
-        turn = start(bridge, "Can I get a laptop for under 800 DT?")
+        turn = start(
+            bridge, "Can I get a laptop for under 800 DT? 16 GB would be nice."
+        )
         case = bridge.coordinator.get(turn["case"]["case_id"])
         assert case.requirements.max_price_millimes == 800_000
         a = "https://www.tunisianet.com.tn/pc-portable/101-a.html"

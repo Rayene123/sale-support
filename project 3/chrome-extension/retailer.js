@@ -74,7 +74,7 @@ export async function captureInPage(target, kind, useCurrent, patterns) {
   }
   copy.querySelectorAll("script, style, noscript, iframe, svg, img, picture, button, input:not(.js-cart-line-product-quantity)")
     .forEach(element => element.remove());
-  const attributes = new Set(["id", "class", "itemprop", "itemtype", "href", "content", "rel", "data-id-product", "value", "aria-disabled"]);
+  const attributes = new Set(["id", "class", "itemprop", "itemtype", "href", "content", "rel", "data-id-product", "data-id-product-attribute", "data-product-type", "value", "aria-disabled"]);
   for (const element of [copy, ...copy.querySelectorAll("*")]) {
     for (const attribute of [...element.attributes]) {
       if (!attributes.has(attribute.name)) element.removeAttribute(attribute.name);
@@ -126,5 +126,5 @@ export async function captureInPage(target, kind, useCurrent, patterns) {
     }
   }
   if (html.length > 500000) return { error: "unsupported_page" };
-  return { html };
+  return { html, ...(kind === "catalog" && useCurrent && samePage ? { historical: true } : {}) };
 }

@@ -70,20 +70,32 @@ class AttributeConstraint(Contract):
         return f"spec_{self.key}"
 
 
+class CompatibilityTarget(Contract):
+    listing_id: str
+    listing_url: CatalogURL
+    variant: str | None = None
+    reference: str = Field(min_length=1, max_length=120)
+    source: Literal["cart_reference", "shopper_reference"]
+    relationship: Literal["model", "variant"] = "model"
+
+
 class Requirements(Contract):
     # The SSD shape remains readable for saved checkpoints and the original benchmark.
     category: Literal["ssd", "catalog"] = "catalog"
     query: str | None = Field(default=None, min_length=1, max_length=120)
     attributes: tuple[AttributeConstraint, ...] = Field(default=(), max_length=12)
 
+    compatibility_target: CompatibilityTarget | None = None
     subject: str | None = Field(default=None, min_length=1, max_length=120)
     preferences: tuple[AttributeConstraint, ...] = Field(default=(), max_length=12)
     use_case: str | None = Field(default=None, max_length=160)
     requested_field: ProductField | None = None
+    unresolved: tuple[str, ...] = Field(default=(), max_length=8)
 
     ranking: Literal["value", "cheapest", "near_budget"] = "value"
     capacity_gb: PositiveInt | None = None
     min_price_millimes: NonnegativeInt | None = None
+    min_price_exclusive: bool = False
     max_price_millimes: NonnegativeInt | None = None
     max_price_exclusive: bool = False
     interface: Interface | None = None
@@ -96,10 +108,23 @@ class Requirements(Contract):
         if (
             low is not None
             and high is not None
-            and (low > high or (low == high and self.max_price_exclusive))
+            and (
+                low > high
+                or (
+                    low == high
+                    and (self.min_price_exclusive or self.max_price_exclusive)
+                )
+            )
         ):
             raise ValueError("The price range is empty")
+        if self.ranking == "near_budget" and high is None:
+            raise ValueError("A nearest-budget search requires a price target")
         return self
+
+    def decision_fields(self) -> set[ProductField]:
+        return (
+            {"price_millimes"} if self.ranking in {"cheapest", "near_budget"} else set()
+        )
 
     def required_fields(self) -> set[ProductField]:
         fields: set[ProductField] = set()
@@ -115,6 +140,8 @@ class Requirements(Contract):
             ):
                 fields.add("price_millimes")
         fields.update(item.field for item in self.attributes)
+        if self.compatibility_target:
+            fields.add("spec_compatibility")
         if self.interface is not None:
             fields.add("interface")
         if self.form_factor is not None:
@@ -159,6 +186,7 @@ class PageObservation(Contract):
     url: CatalogURL
     captured_at: AwareDatetime
     duration_ms: NonnegativeInt | None = None
+    historical: bool = False
     html: str | None = Field(default=None, min_length=1, max_length=500_000)
     error: PageError | None = None
 
@@ -178,6 +206,10 @@ class Evidence(Contract):
     captured_at: AwareDatetime
     source: Literal["listing", "detail"]
     observation_id: str | None = None
+    owner_listing_id: str | None = None
+    owner_region: str | None = None
+    variant_id: str | None = None
+    price_basis: Literal["listing", "pack", "variant"] | None = None
 
 
 class Offer(Contract):
@@ -202,6 +234,7 @@ class Finding(Contract):
     reason: str
     evidence_ids: tuple[str, ...] = ()
     next_check: Literal["detail", "recheck"] | None = None
+    compatibility_target: CompatibilityTarget | None = None
 
 
 class Attempt(Contract):

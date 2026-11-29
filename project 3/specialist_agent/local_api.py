@@ -15,7 +15,6 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from pydantic import Field, ValidationError
 
 from .cart import CartCoordinator, parse_cart
-from .chat import parse_turn
 from .contracts import Contract, PageObservation, Requirements
 from .coordinator import Coordinator
 from .conversation import Conversation, TurnRequest, TurnResult
@@ -23,7 +22,8 @@ from .language import LocalLanguage
 from .researcher import TunisianetResearcher
 from .response import OllamaResponseWriter, render_response
 from .tunisianet import page_target
-from .verifier import CatalogVerifier
+from .verifier import CatalogVerifier, verified_case_view
+from .shopping_answer import case_facts, project_cards
 
 BODY_LIMIT = 2_500_000
 EXTENSION_ORIGIN = "chrome-extension://dokmblpnaaemhmjpoeghookcbcgpcgdm"
@@ -93,21 +93,23 @@ class Bridge:
                     )
         if (method, path) == ("POST", "/v1/chat"):
             request = ChatRequest.model_validate(body)
-            previous = (
-                self.coordinator.get(request.case_id) if request.case_id else None
-            )
             start = page_target(request.start_url) if request.start_url else None
             if request.start_url and not start:
                 raise ValueError("Open a Tunisianet product or catalog page first.")
-            turn = parse_turn(request.message, previous, start)
-            if "reply" in turn:
-                return 200, turn
-            if "explain" in turn and previous:
-                return 200, {"reply": render_response(previous, self.writer).text}
-            case = self.coordinator.start(
-                turn["requirements"], start_url=turn["start_url"]
+            if not self.conversation:
+                raise ValueError("The conversational workflow is unavailable.")
+            turn = self.conversation.start(
+                TurnRequest(
+                    message=request.message, case_id=request.case_id, start_url=start
+                ),
+                legacy=True,
             )
-            return 200, {"case": case.model_dump(mode="json")}
+            if "case" in turn:
+                return 200, {"case": turn["case"]}
+            result = {"reply": turn["reply"]}
+            if turn.get("view"):
+                result["view"] = turn["view"]
+            return 200, result
         if (method, path) == ("POST", "/v1/cases"):
             start = StartCase.model_validate(body)
             target = page_target(start.start_url) if start.start_url else None
@@ -149,11 +151,20 @@ class Bridge:
         elif method == "POST" and action == "cancel":
             case = self.coordinator.cancel(case_id)
         elif method == "GET" and action == "response":
-            response = render_response(self.coordinator.get(case_id), self.writer)
-            return 200, {"text": response.text, "source": response.source}
+            case = verified_case_view(self.coordinator.get(case_id))
+            response = render_response(case, self.writer)
+            return 200, {
+                "text": response.text,
+                "source": response.source,
+                "answer": {
+                    "cards": project_cards(
+                        case_facts(case, current_decision=True)["products"]
+                    )
+                },
+            }
         else:
             return 404, {"error": "Unknown research action"}
-        return 200, case.model_dump(mode="json")
+        return 200, verified_case_view(case).model_dump(mode="json")
 
 
 @contextmanager

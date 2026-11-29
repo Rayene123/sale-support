@@ -110,8 +110,11 @@ function scrollChat() {
 
 function chatBubble(message) {
   const bubble = element("article", undefined, "message " + message.role);
-  if (message.role === "assistant") bubble.append(element("span", "The Specialist", "speaker"));
-  bubble.append(element("p", message.text));
+  if (message.role === "assistant") bubble.append(element("span",
+    message.historical && message.cards?.length ? "The Specialist · Saved answer" : "The Specialist", "speaker"));
+  const text = element("p", message.text);
+  text.dir = "auto";
+  bubble.append(text);
   if (message.turnId) {
     const trace = element("button", "View trace", "text-action");
     trace.type = "button";
@@ -122,7 +125,7 @@ function chatBubble(message) {
     });
     bubble.append(trace);
   }
-  for (const card of message.cards || []) bubble.append(productCard(card));
+  for (const card of message.cards || []) bubble.append(productCard(card, message.language));
   if (message.unverified?.length) {
     const report = element("details", undefined, "unverified");
     report.append(element("summary", "Unconfirmed requirements"));
@@ -158,21 +161,27 @@ function labelFor(field) {
   return fieldLabels[field] || words.charAt(0).toUpperCase() + words.slice(1);
 }
 
-function factValue(fact) {
+function factValue(fact, language = "en") {
+  const locale = { fr: "fr-TN", ar: "ar-TN", tn: "ar-TN" }[language] || "en-TN";
   if (fact.field === "price_millimes") {
-    return (fact.value / 1000).toLocaleString("en-TN", {
+    return (fact.value / 1000).toLocaleString(locale, {
       minimumFractionDigits: 3, maximumFractionDigits: 3,
     }) + " TND";
   }
   if (fact.field === "availability") {
-    return { in_stock: "In stock", on_order: "On order", arriving: "Arriving", unavailable: "Unavailable" }[fact.value] || "Availability unknown";
+    const labels = {
+      "en-TN": { in_stock: "In stock", on_order: "On order", arriving: "Arriving", unavailable: "Unavailable" },
+      "fr-TN": { in_stock: "En stock", on_order: "Sur commande", arriving: "En arrivage", unavailable: "Indisponible" },
+      "ar-TN": { in_stock: "متوفر", on_order: "حسب الطلب", arriving: "قيد الوصول", unavailable: "غير متوفر" },
+    };
+    return labels[locale][fact.value] || "Availability unknown";
   }
   if (fact.field === "in_stock") return fact.value ? "In stock" : "Out of stock";
   if (fact.field === "capacity_gb") return fact.value + " GB";
   return String(fact.value);
 }
 
-function productCard(card) {
+function productCard(card, language) {
   const product = element("article", undefined, "surface product-card");
   const title = element("h3");
   const link = retailerLink(card.url, card.title);
@@ -183,15 +192,15 @@ function productCard(card) {
   const stock = card.facts.find(fact => fact.field === "availability") ||
     card.facts.find(fact => fact.field === "in_stock");
   const meta = element("div", undefined, "product-state");
-  if (price) meta.append(element("strong", factValue(price), "product-price"));
-  if (stock) meta.append(element("span", factValue(stock), (stock.value === true || stock.value === "in_stock") ? "availability in-stock" : "availability"));
+  if (price) meta.append(element("strong", factValue(price, language), "product-price"));
+  if (stock) meta.append(element("span", factValue(stock, language), (stock.value === true || stock.value === "in_stock") ? "availability in-stock" : "availability"));
   if (meta.childElementCount) product.append(meta);
 
   const specs = card.facts.filter(fact => !["price_millimes", "in_stock", "availability"].includes(fact.field));
   if (specs.length) {
     const list = element("dl", undefined, "product-specs");
     for (const fact of specs.slice(0, 3)) {
-      list.append(element("dt", labelFor(fact.field)), element("dd", factValue(fact)));
+      list.append(element("dt", labelFor(fact.field)), element("dd", factValue(fact, language)));
     }
     product.append(list);
   }
@@ -211,30 +220,13 @@ function productCard(card) {
   return product;
 }
 
-function resultEvidence(state) {
-  const requested = new Set([
-    ...(state.requirements.attributes || []).map(attr => "spec_" + attr.key),
-    ...["capacity_gb", "interface", "form_factor"].filter(field => state.requirements[field] != null),
-  ]);
-  if (state.requirements.require_in_stock) requested.add("in_stock");
-  if (state.requirements.max_price_millimes != null) requested.add("price_millimes");
-  const offers = new Map(state.offers.map(offer => [offer.listing_id, offer]));
-  const cards = state.match_ids.map(id => offers.get(id)).filter(Boolean).map(offer => {
-    const evidence = new Map(offer.evidence.map(fact => [fact.id, fact]));
-    const facts = state.findings.filter(item => item.listing_id === offer.listing_id &&
-      item.verdict === "pass" && item.field !== "product_title")
-      .sort((a, b) => Number(requested.has(b.field)) - Number(requested.has(a.field)))
-      .map(item => evidence.get(item.evidence_ids[0])).filter(Boolean);
-    return { title: offer.title, url: offer.url, facts: facts.slice(0, 20) };
-  });
-  const failed = new Set(state.findings.filter(item => item.verdict === "fail").map(item => item.listing_id));
-  const relevant = new Set(state.findings.filter(item =>
-    item.field === "product_title" && item.verdict === "pass").map(item => item.listing_id));
-  const titles = new Map(state.offers.map(offer => [offer.listing_id, offer.title]));
-  const unverified = [...new Set(state.findings.filter(item => item.verdict === "unknown" &&
-    requested.has(item.field) && !failed.has(item.listing_id) && relevant.has(item.listing_id) && titles.has(item.listing_id))
-    .map(item => titles.get(item.listing_id) + " · " + labelFor(item.field)))].slice(0, 5);
-  return { cards, unverified };
+function finalKey(state) {
+  return activeTurn || state.case_id + ":" + state.revision + ":" + state.status;
+}
+
+function hasFinalReply(state) {
+  return messages.some(message => message.key === finalKey(state) ||
+    (activeTurn && message.turnId === activeTurn && message.key.startsWith(state.case_id + ":")));
 }
 
 function renderResearch() {
@@ -246,7 +238,7 @@ function renderResearch() {
   $("case-status").textContent = busy ? "Checking Tunisianet…" : "Search paused";
   $("cancel").hidden = done;
   $("continue").hidden = busy || state.pending?.kind !== "page";
-  if (done && !busy && !messages.some(message => message.key === state.case_id + ":" + state.revision + ":" + state.status)) {
+  if (done && !busy && !hasFinalReply(state)) {
     $("case-progress").hidden = false;
     $("case-status").textContent = "Reply pending";
     $("continue").hidden = false;
@@ -256,8 +248,8 @@ function renderResearch() {
 }
 
 async function finishResearch(state) {
-  const version = state.case_id + ":" + state.revision + ":" + state.status;
-  if (messages.some(message => message.key === version) || composingReply === version) return;
+  const version = finalKey(state);
+  if (hasFinalReply(state) || composingReply === version) return;
   composingReply = version;
   const turnId = activeTurn;
   try {
@@ -267,7 +259,7 @@ async function finishResearch(state) {
       await updateResearch(response.case, response.case.requirements.query || "Catalog inspection");
       return true;
     }
-    const evidence = turnId ? { cards: response.answer?.cards || [] } : resultEvidence(state);
+    const evidence = { cards: response.answer?.cards || [], language: response.answer?.language };
     await appendMessage("assistant", response.reply || response.text, version, { ...evidence, turnId });
   } finally {
     if (composingReply === version) composingReply = undefined;
@@ -505,7 +497,7 @@ composer.addEventListener("submit", async event => {
     lastTurn = turn.turn_id;
     await chrome.storage.local.set({ lastTurn });
     await remember(turn.turn_id, "turn", text.slice(0, 90));
-    if (turn.reply) await appendMessage("assistant", turn.reply, turn.turn_id, { turnId: turn.turn_id, label: text.slice(0, 90), cards: turn.answer?.cards || [] });
+    if (turn.reply) await appendMessage("assistant", turn.reply, turn.turn_id, { turnId: turn.turn_id, label: text.slice(0, 90), cards: turn.answer?.cards || [], language: turn.answer?.language });
     if (turn.view === "cart") selectView("cart");
     if (turn.case) {
       activeTurn = turn.turn_id;
@@ -572,7 +564,7 @@ async function restoreResearch() {
 
 async function bootstrap() {
   const saved = await chrome.storage.local.get(["chatMessages", "recentRuns", "lastTurn"]);
-  messages = saved.chatMessages || [];
+  messages = (saved.chatMessages || []).map(message => ({ ...message, historical: true }));
   lastTurn = saved.lastTurn;
   $("messages").replaceChildren(...messages.map(chatBubble));
   recentRuns = saved.recentRuns || [];

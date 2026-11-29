@@ -85,7 +85,14 @@ def test_matches_primary_product_not_compatibility_or_bundle_feature(
     query, title, category, expected
 ):
     assert (
-        product_matches(query, title, f"{BASE_URL}/{category}/123-product.html")
+        product_matches(
+            query,
+            title,
+            f"{BASE_URL}/{category}/123-product.html",
+            brands=(title.split()[0],)
+            if title.startswith(("LENOVO", "Samsung", "Sony"))
+            else (),
+        )
         is expected
     )
 
@@ -243,4 +250,4 @@ def test_search_with_only_related_items_clearly_reports_no_match():
         case = bridge.coordinator.get(turn["case"]["case_id"])
         case = observe(bridge.coordinator, case.pending, listing(accessory))
         assert not case.match_ids and not case.pending
-        assert "none sold the product" in resume(bridge, turn, "case")["reply"]
+        assert "aucune ne vend le produit" in resume(bridge, turn, "case")["reply"]
