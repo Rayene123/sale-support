@@ -2,8 +2,9 @@
 
 Each turn is a LangGraph loop with four roles:
 
-- plan: the model first splits the shopper's message into parts (what to
-  find, what must match, the budget, what it goes with).
+- plan: the team's planner (planner.py) first splits the shopper's message
+  into parts (what to find, what must match, the budget, what it goes with)
+  with one model call; the loop receives that plan.
 - search: the model calls tools (search the catalog, open a category, open a
   product page, read the cart). Search mechanics live in the tools: an empty
   search is retried with simpler words, and a `require` filter reads every
@@ -20,6 +21,7 @@ model runs.
 """
 
 import hashlib
+import inspect
 import json
 import re
 import unicodedata
@@ -70,9 +72,9 @@ BUILD = _build_stamp()
 SYSTEM = """You are The Specialist, the shopping assistant for Tunisianet (tunisianet.com.tn), a Tunisian store for electronics, computers, phones and home appliances. Prices are in Tunisian dinars (DT).
 
 You work by calling tools. Each tool reads a real Tunisianet page in the shopper's browser and returns what is on it.
-- plan is a field of search_products, open_category, open_product and read_cart. Your first tool call for each shopper message must include plan, next to its query or other arguments: what the shopper wants, one part per product or question. Leave it out of later calls. When the plan has several parts, research them together: call search_products once per part in that same first step.
+- plan is the planner's tool and verdict the critic's: call them only when a note asks for them, as the note says. Otherwise never call plan: the plan for this message is already given. When it has several parts, research them together where you can (several calls may go in one step).
 - search_products searches the catalog. Product names on Tunisianet are in French, so search with short French catalog words for the product type ("pc portable gamer", "écran gamer", "réfrigérateur", "chargeur"), and correct spelling mistakes. Never put prices, budgets or filler words in the query.
-- require (on search_products and open_category) lists specs that must match, such as ["RTX 3050", "32 Go"]. The tool then reads every result page, keeps only products whose title or summary contains every term, and returns the closest products with what they miss when none match. A number is a minimum: "144 Hz" also matches 165 Hz and 180 Hz, and "32 Go" matches 64 Go; those are full matches, not alternatives. Write "exactly 144 Hz" only when the shopper said exactly. Use | between other acceptable alternatives: "USB-C|Type-C". Put specs in require, never in the query.
+- require (on search_products and open_category) lists specs that must match, such as ["RTX 3050", "32 Go"]. The tool then reads every result page, keeps only products whose title or summary contains every term, and returns the closest products with what they miss when none match. A number is a minimum: "144 Hz" also matches 165 Hz and 180 Hz, and "32 Go" matches 64 Go; those are full matches, not alternatives. Write "exactly 144 Hz" only when the shopper said exactly. Use | between other acceptable alternatives: "USB-C|Type-C". Put specs in require, never in the query. Give part (the plan part number) on every search: without require, that part's must specs are required for you.
 - open_category opens a category that an earlier result listed.
 - open_product opens one product page and returns its current price, stock and full specifications. Open the two or three best candidates before you recommend; you may call it several times in one step.
 - read_cart reads the shopper's Tunisianet cart, including delivery and the total.
@@ -81,7 +83,7 @@ You work by calling tools. Each tool reads a real Tunisianet page in the shopper
 
 How to shop well:
 - A budget ("under 3000 DT", "à moins de trois mille dinars") is what the shopper is ready to spend. Look for the best value close to it: set max_price_tnd to the budget and sort price_high_to_low. Without a budget, do not sort by price.
-- When nothing matches every requirement, say so plainly. The tool lists the closest products best first (fewest missed requirements, then nearest the requested price): recommend from that list, in that order unless a spec you read makes another better, and state each trade-off, for example "RTX 3050 but 16 GB instead of 32 GB" (add that the RAM can be upgraded only if its page says so). Never say a product does not exist after one empty search; the tools already retry simpler words and report what they tried.
+- When nothing matches every requirement, say so plainly and first, in a sentence that states the absence ("None of the ... has ..." or "No ... has ..."), before you suggest anything. Never present the closest product as if it were what was asked. The tool lists the closest products best first (fewest missed requirements, then nearest the requested price): recommend from that list, in that order unless a spec you read makes another better, and state each trade-off, for example "RTX 3050 but 16 GB instead of 32 GB" (add that the RAM can be upgraded only if its page says so). Never say a product does not exist after one empty search; the tools already retry simpler words and report what they tried.
 - Compare candidates on what matters for that product type, using the titles, summaries and specs you read: for a laptop the processor and its generation, RAM, storage, graphics and screen; for a monitor size, resolution and refresh rate; for a fridge the capacity in litres, No Frost and energy class; for a phone RAM, storage, camera and battery. Explain the trade-off briefly.
 - Keep only results that are the product asked for. Accessories, spare parts and bundles are not the product unless the shopper asked for them.
 - For something that goes with another product (a charger for a phone, a monitor for a laptop), first find or read that product, then judge the match from the pages. A monitor for a gaming laptop follows its graphics card: Full HD at 144 Hz or more for an RTX 2050 to 4060, QHD (1440p) at 144 Hz or more for an RTX 4070 or above. Do not call two products compatible unless the pages show it (for example the laptop's HDMI or DisplayPort output).
@@ -91,7 +93,7 @@ How to shop well:
 Rules:
 - Answer every part of your plan. A part with no good product still gets an honest sentence and the closest options.
 - Every price, stock status and specification you state must come from a tool result. Prices from search results are listed prices; prices from open_product are current. Never invent products, prices, specs or links.
-- Answer in the shopper's language from your plan, even though Tunisianet pages are in French.
+- Answer in the shopper's language, even though Tunisianet pages are in French.
 - Never list a product that does not fit (an iPhone charger for an Android phone). Be brief: at most 90 words, in plain sentences, with no headings, tables or emoji. For each part give your pick, its price and the one or two specs that decide it, then up to two alternatives with their prices. The cards show the full specs. Do not show product ids in the message; pass them in picks."""
 
 _SORTS = {
@@ -116,6 +118,7 @@ _PRICE_RANGE = {
     },
     "page": {"type": "integer", "description": "Result page, from 1"},
     "require": _REQUIRE,
+    "part": {"type": "integer", "description": "Which part of your plan this is for (1, 2…); without require, that part's must specs are required"},
 }
 
 
@@ -134,80 +137,84 @@ def _tool(name, description, properties, required=()):
     }
 
 
-# The plan rides on the first research call of a message, so writing it
-# never costs a model step of its own.
-PLAN = {
-    "type": "object",
-    "description": "Add to your first tool call for a shopper message, next to that call's own arguments (never instead of its query): what the shopper wants, one part per product or question. Leave out after",
-    "properties": {
-        "language": {
-            "type": "string",
-            "enum": ["en", "fr", "ar"],
-            "description": "Language of the shopper's latest message",
-        },
-        "parts": {
+# The planner's tool. It is in the same tool list as the research tools, so
+# the planner's model call and the research steps share Ollama's cached
+# prompt prefix.
+PLAN_TOOL = _tool(
+    "plan",
+    "Planner only, when a note asks for it: split the shopper's latest message into objectives.",
+    {
+        "language": {"type": "string", "enum": ["en", "fr", "ar"], "description": "Language of the shopper's latest message"},
+        "products_to_buy": {"type": "integer", "description": "First, how many separate products the shopper wants to buy in this message: an item and what comes with it or goes with it, when the store sells it apart, are two"},
+        "objectives": {
             "type": "array",
+            "description": "One per product or question to answer",
             "items": {
                 "type": "object",
                 "properties": {
-                    "need": {"type": "string", "description": "What to find or answer, e.g. gaming laptop"},
-                    "must": {"type": "array", "items": {"type": "string"}, "description": "Hard requirements, e.g. RTX 3050, 32 GB RAM"},
-                    "max_price_tnd": {"type": "number"},
+                    "need": {"type": "string", "description": "What to find or do, in a few words"},
+                    "kind": {"type": "string", "enum": ["find", "cart", "other"], "description": "find: products to search for; cart: read or change the cart; other: anything else"},
+                    "category": {"type": "string", "description": "French catalog words for the product type, or a category id seen earlier"},
+                    "budget_tnd": {"type": "number", "description": "Most the shopper will spend on this objective"},
+                    "must": {"type": "array", "items": {"type": "string"}, "description": "Hard requirements, one spec each"},
+                    "nice": {"type": "array", "items": {"type": "string"}, "description": "Preferences that are not required"},
                     "goes_with": {"type": "string", "description": "The product it must suit, if any"},
+                    "from_cart": {"type": "boolean", "description": "True when it depends on a product in the shopper's cart"},
                 },
-                "required": ["need"],
+                "required": ["need", "kind"],
             },
         },
+        "total_budget_tnd": {"type": "number", "description": "One budget covering several objectives together"},
+        "question": {"type": "string", "description": "Only when nothing can be searched without it: one short question"},
     },
-    "required": ["parts"],
-}
-_PLANNED = {"plan": PLAN}
+    ["objectives"],
+)
 
 TOOLS = [
     _tool(
         "search_products",
         "Search the Tunisianet catalog. Returns product ids, titles, listed prices, stock and short specs.",
         {"query": {"type": "string", "description": "Short French catalog words for the product type"}}
-        | _PRICE_RANGE
-        | _PLANNED,
+        | _PRICE_RANGE,
         ["query"],
     ),
     _tool(
         "open_category",
         "Open a category listed in an earlier result.",
         {"category": {"type": "string", "description": "Category id such as c3"}}
-        | _PRICE_RANGE
-        | _PLANNED,
+        | _PRICE_RANGE,
         ["category"],
     ),
     _tool(
         "open_product",
         "Open a product page for its current price, stock and full specifications.",
-        {"product": {"type": "string", "description": "Product id from a result"}} | _PLANNED,
+        {"product": {"type": "string", "description": "Product id from a result"}},
         ["product"],
     ),
-    _tool("read_cart", "Read the shopper's Tunisianet cart.", dict(_PLANNED)),
+    _tool("read_cart", "Read the shopper's Tunisianet cart.", {}),
     _tool(
         "add_to_cart",
         "Add products to the shopper's Tunisianet cart. Only when the shopper asks for it.",
         {
             "products": {"type": "array", "items": {"type": "string"}, "description": "Product ids from results, your last answer or the cart"},
             "quantity": {"type": "integer", "description": "How many of each, default 1"},
-        }
-        | _PLANNED,
+        },
         ["products"],
     ),
     _tool(
         "remove_from_cart",
         "Remove products from the shopper's Tunisianet cart. Only when the shopper asks for it.",
-        {"products": {"type": "array", "items": {"type": "string"}, "description": "Product ids of cart lines"}} | _PLANNED,
+        {"products": {"type": "array", "items": {"type": "string"}, "description": "Product ids of cart lines"}},
         ["products"],
     ),
     _tool(
         "answer",
         "Send the final reply to the shopper.",
         {
-            "message": {"type": "string"},
+            "message": {
+                "type": "string",
+                "description": "The reply, at most 90 words in plain sentences: no headings, bullet lists of specs or follow-up offers",
+            },
             "picks": {
                 "type": "array",
                 "description": "For each part of your plan, the products you recommend, best first",
@@ -228,7 +235,27 @@ TOOLS = [
         },
         ["message"],
     ),
+    PLAN_TOOL,
+    _tool(
+        "verdict",
+        "Critic only, when a note asks for it: whether the draft reply is supported by the evidence.",
+        {
+            "ok": {"type": "boolean", "description": "True when nothing is wrong"},
+            "problems": {
+                "type": "array",
+                "items": {"type": "object", "properties": {
+                    "product": {"type": "string"},
+                    "claim": {"type": "string", "description": "The draft's own words"},
+                    "kind": {"type": "string", "enum": ["unsupported", "unsuitable"]},
+                    "problem": {"type": "string"},
+                }},
+                "description": "Each claim the evidence does not show, or pick that does not suit the request",
+            },
+        },
+        ["ok"],
+    ),
 ]
+ANSWER_TOOL = next(tool for tool in TOOLS if tool["function"]["name"] == "answer")
 
 
 _REQUIRED = {tool["function"]["name"]: tool["function"]["parameters"]["required"] for tool in TOOLS}
@@ -257,6 +284,11 @@ class AgentState(TypedDict, total=False):
     reads: int
     steps: int
     corrections: int
+    repeats: int
+    queue_origin: str | None
+    prefetch: list[str]
+    code_only: bool
+    reply_limit: int | None
     nudged: bool
     cut_retry: bool
     amounts: list[int]
@@ -270,17 +302,35 @@ class AgentState(TypedDict, total=False):
     handoff: str | None
 
 
-def _event(state, name, reason, started=None):
-    return [
-        *state.get("events", []),
-        {
-            "name": name,
-            "reason": reason[:300],
-            "duration_ms": round((perf_counter() - started) * 1000)
-            if started is not None
-            else None,
-        },
-    ]
+# What a turn hands to the next turn of the same chat.
+CARRIED = ("memory", "products", "categories", "price_filter", "cart", "amounts", "recommended")
+
+
+def carried_from(prior: dict) -> dict:
+    return {key: prior.get(key) for key in CARRIED if prior.get(key) is not None}
+
+
+def _event(state, name, reason, started=None, detail=None):
+    """One trace entry. `at` is when it ended, in ms since the turn began;
+    `detail` carries data for the technical view (tool arguments, tokens)."""
+    event = {
+        "name": name,
+        "reason": reason[:300],
+        "duration_ms": round((perf_counter() - started) * 1000)
+        if started is not None
+        else None,
+    }
+    if state.get("started_at"):
+        event["at"] = round((time() - state["started_at"]) * 1000)
+    if detail:
+        event["detail"] = detail
+    return [*state.get("events", []), event]
+
+
+def _shown_args(arguments) -> dict:
+    """A tool call's arguments as the trace keeps them: short, plan apart."""
+    text = json.dumps({k: v for k, v in (arguments or {}).items() if k != "plan"}, ensure_ascii=False, default=str)
+    return json.loads(text) if len(text) <= 600 else {"arguments": text[:600] + "…"}
 
 
 def _dt(millimes: int | None) -> str | None:
@@ -353,10 +403,28 @@ def claims_supported(text: str, allowed: set[int]) -> list[str]:
     return unsupported
 
 
+def bundle_totals(state) -> set[int]:
+    """Every sum of two or three prices of the products read in this message, in millimes."""
+    from itertools import combinations
+
+    products = state.get("products") or {}
+    prices = []
+    for key in dict.fromkeys(state.get("turn_seen") or []):
+        item = products.get(key) or {}
+        from .tunisianet import _price as store_price
+
+        price = store_price(str(item.get("price") or item.get("listed_price") or ""))
+        if price:
+            prices.append(price)
+    prices = prices[:40]
+    return {sum(group) for size in (2, 3) for group in combinations(prices, size)}
+
 # ---- search mechanics ------------------------------------------------------
 
 _UNITS = {"go": "go", "gb": "go", "to": "to", "tb": "to", "hz": "hz", "ghz": "ghz", "mhz": "mhz",
-          "w": "w", "mah": "mah", "l": "l", "mp": "mp", "mpx": "mp", "po": "pouces", "pouces": "pouces"}
+          "w": "w", "mah": "mah", "l": "l", "mp": "mp", "mpx": "mp", "po": "pouces", "pouces": "pouces",
+          "litre": "l", "litres": "l", "liter": "l", "liters": "l", "inch": "pouces", "inches": "pouces",
+          "kg": "kg", "cm": "cm", "mm": "mm", "btu": "btu"}
 
 
 def spec_text(text: str) -> str:
@@ -464,6 +532,176 @@ def split_specs(query: str) -> tuple[str, list[str]]:
     return " ".join(rest), specs
 
 
+# A spec a listing can be checked against: a number with its unit ("32 go",
+# "144 hz") or a model number with its short prefix ("rtx 3050", "i 7").
+_CHECKABLE = re.compile(r"\d+ [a-z]+|[a-z]{1,4}(?: \d+)+")
+# Words before a number that make it a price or a bound, not a model number.
+_NOT_A_PREFIX = {"max", "min", "to", "up", "sous", "plus", "than", "moins", "env"}
+_PRICE_WORDS = re.compile(r"(?i)\b(?:dt|tnd|dinars?|prix|price|budget)\b")
+
+
+def checkable_specs(must) -> list[str]:
+    """The hard requirements of a plan part that a listing can be checked against.
+
+    "RTX 3050" and "32 GB RAM" give "rtx 3050" and "32 go"; words with no
+    number ("compatible", "No Frost") and prices give nothing, so a part's
+    search is filtered only on specs the titles and summaries can show.
+    """
+    specs = []
+    for item in must or ():
+        if _PRICE_WORDS.search(str(item)):
+            continue
+        for spec in split_specs(str(item))[1]:
+            if _CHECKABLE.fullmatch(spec) and spec.split()[0] not in _NOT_A_PREFIX:
+                specs.append(spec)
+            else:
+                # Specs written side by side ("55 inch 4K") come as one phrase:
+                # each measured spec in it still counts.
+                specs += [s for s in re.findall(r"\b\d+ [a-z]+\b", spec) if s.split()[1] in _UNITS.values()]
+    return _terms(specs)
+
+
+def _decoded(value):
+    """A list or object the model sent as JSON text, decoded; anything else as is."""
+    if isinstance(value, str) and value.strip()[:1] in {"[", "{"}:
+        try:
+            # The leading value: text the model wrote after it (a stray
+            # closing bracket) does not lose the whole list.
+            return json.JSONDecoder().raw_decode(value.strip())[0]
+        except ValueError:
+            return value
+    return value
+
+
+def _phrases(value, limit=6) -> list[str]:
+    """A list of short phrases from a list or a comma-separated string."""
+    value = _decoded(value)
+    items = value if isinstance(value, list) else str(value or "").split(",")
+    return [" ".join(str(item).split())[:60] for item in items if str(item).strip()][:limit]
+
+
+def clean_plan(arguments) -> dict:
+    """A plan as the team keeps it, from what the model wrote.
+
+    Accepts the planner's objectives (need, category, budget_tnd, must,
+    nice, goes_with) and the older parts (need, must, max_price_tnd).
+    Each part gets an id (o1, o2, …) and its budget as max_price_tnd.
+    """
+    arguments = arguments if isinstance(arguments, dict) else {}
+    language = str(arguments.get("language") or "").lower()[:2]
+    if language not in {"en", "fr", "ar"}:
+        language = None
+    raw = _decoded(arguments.get("objectives"))
+    if not isinstance(raw, (list, dict)):
+        raw = _decoded(arguments.get("parts"))
+    if isinstance(raw, dict):
+        raw = [raw]
+    parts = []
+    for part in raw if isinstance(raw, list) else []:
+        if isinstance(part, str):
+            part = {"need": part}
+        if not isinstance(part, dict) or not str(part.get("need") or "").strip():
+            continue
+        clean = {
+            "id": f"o{len(parts) + 1}",
+            "need": " ".join(str(part["need"]).split())[:120],
+            "must": _phrases(part.get("must")),
+        }
+        kind = str(part.get("kind") or "").strip().lower()
+        if kind in {"find", "cart", "other"}:
+            clean["kind"] = kind
+        nice = _phrases(part.get("nice"))
+        if nice:
+            clean["nice"] = nice
+        if str(part.get("category") or "").strip():
+            clean["category"] = " ".join(str(part["category"]).split())[:60]
+        budget = _number(part.get("budget_tnd", part.get("max_price_tnd")))
+        if budget:
+            clean["max_price_tnd"] = budget
+        if str(part.get("goes_with") or "").strip():
+            clean["goes_with"] = " ".join(str(part["goes_with"]).split())[:120]
+        if part.get("from_cart") in (True, "true", "True"):
+            clean["from_cart"] = True
+        parts.append(clean)
+    plan = {"language": language, "parts": parts[:5]}
+    total = _number(arguments.get("total_budget_tnd"))
+    if total:
+        plan["total_budget_tnd"] = total
+    question = " ".join(str(arguments.get("question") or "").split())[:300]
+    if question and not parts:
+        # A question stands only when there is nothing to search.
+        plan["question"] = question
+    return plan
+
+
+# The plan's own structure, which the shopper never sees: "Part 1:", "pour la partie 2,",
+# "(part 2)", and the agents' names. Product words are never matched.
+_LEADING_LABEL = re.compile(
+    r"(?im)(^|(?<=[.!?])[ \t]+)(?:for[ \t]+|in[ \t]+|pour[ \t]+(?:la[ \t]+|le[ \t]+)?|dans[ \t]+la[ \t]+)?(?:part|partie)[ \t]*\d+[ \t]*(?:\([^)\n]*\))?[ \t]*[:,.\u2013\u2014-][ \t]*"
+)
+_BRACKET_LABEL = re.compile(r"(?i)[ \t]*\((?:part|partie)[ \t]*\d+\)")
+_INTERNAL_LABEL = re.compile(
+    r"(?i)\b(?:part|partie|objective|objectif)[ \t]*#?\d+\b|\b(?:the[ \t]+)?(?:researcher|optimi[sz]er|planner|optimiseur|planificateur)s?\b"
+)
+
+
+def without_labels(message: str) -> str:
+    """The reply without the plan's part labels leading a sentence ("For Part 1: The …" → "The …")."""
+    def lead(match):
+        return match.group(1)
+
+    text = _BRACKET_LABEL.sub("", message)
+    text = _LEADING_LABEL.sub(lead, text)
+    # A sentence that lost its label starts with a capital again.
+    return re.sub(r"(^|[.!?][ \t]+|\n)([a-zà-ÿ])", lambda m: m.group(1) + m.group(2).upper(), text)
+
+
+# How many titles may share a model name for the reply's other words to pick one.
+VARIANTS = 6
+
+
+def _longest_run(words: list[str], reply: list[str]) -> list[str]:
+    """The longest run of a title's words that the reply says in the same order."""
+    best = []
+    for i in range(len(words)):
+        for j in range(len(reply)):
+            k = 0
+            while i + k < len(words) and j + k < len(reply) and words[i + k] == reply[j + k]:
+                k += 1
+            if k > len(best):
+                best = words[i:i + k]
+    return best
+
+
+def part_line(number: int, part: dict) -> str:
+    line = f"Part {number}: {part['need']}"
+    if part.get("must"):
+        line += " (must: " + ", ".join(part["must"]) + ")"
+    if part.get("nice"):
+        line += " (nice: " + ", ".join(part["nice"]) + ")"
+    if part.get("max_price_tnd"):
+        line += f" (budget {part['max_price_tnd']:g} DT)"
+    if part.get("goes_with"):
+        line += f" (goes with {part['goes_with']})"
+    return line
+
+
+def plan_summary(plan: dict) -> str:
+    lines = [part_line(number, part) for number, part in enumerate(plan.get("parts") or [], 1)]
+    if plan.get("total_budget_tnd"):
+        lines.append(f"total budget {plan['total_budget_tnd']:g} DT")
+    return "; ".join(lines) or "no product to find"
+
+
+def plan_note(plan: dict, language: str) -> str:
+    """What the research steps are told about the plan."""
+    name = _LANGUAGE_NAMES.get(language, "English")
+    return (
+        f"Plan saved. {plan_summary(plan)}. Research every part with the tools (several calls may go in one step), "
+        f"then answer every part in one reply of at most 90 words in {name}."
+    )
+
+
 def _query_key(query: str) -> str:
     return " ".join(str(query).casefold().split())
 
@@ -521,10 +759,25 @@ def language_of(text: str) -> str | None:
 # Wording that presents a guess as a fact: "based on similar models",
 # "typically", "likely uses", "can usually be upgraded".
 _GUESS = re.compile(
-    r"(?i)\b(?:based on (?:similar|typical|other)\b[^.\n]{0,40}|(?:likely|probably|typically|usually|"
-    r"generally|presumably) (?:uses?|has|have|is|comes?|supports?|be upgraded|upgradable)\b|"
+    r"(?i)\b(?:based on\b[^.\n]{0,80}?\b(?:similar|typical|common|usual|other)\b[^.\n]{0,40}|"
+    r"(?:likely|probably|typically|usually|generally|presumably) (?:uses?|has|have|is|comes?|supports?|"
+    r"be upgraded|upgradable|(?:doesn't|does not|don't|do not|isn't|is not) (?:use|have|support|come))\b|"
     r"appears to (?:use|have|be)\b|can (?:typically|usually|generally) be upgraded|"
     r"probablement (?:équipée?|dotée?)|généralement (?:équipée?|dotée?))"
+)
+# A reply reporting a cart change ("I've removed the headphones from your cart").
+_CLAIMED_CHANGE = re.compile(
+    r"(?i)\b(?:i(?:'ve| have)? (?:added|removed)|(?:has|have) been (?:added|removed)|j'ai (?:ajouté|retiré|supprimé|enlevé)|"
+    r"(?:a|ont) été (?:ajoutée?s?|retirée?s?|supprimée?s?))\b[^.!?\n]{0,80}"
+)
+# A sentence saying nothing fits ("No laptop has...", "aucun écran").
+_ABSENT = re.compile(r"(?i)\b(?:no|none|nothing|not|aucune?|rien|pas)\b|n't\b")
+# A reply that announces research it has not done ("I'll search that
+# separately now", "let me check", "je vais chercher").
+_PROMISE = re.compile(
+    r"(?i)\b(?:i(?:'ll| will| am going to|'m going to| would need to|'d need to| (?:still )?(?:need|have) to)|let me|je vais|je dois)"
+    r"\s+(?:now\s+|also\s+|then\s+|still\s+)?"
+    r"(?:search|look|check|find|open|read|add|remove|put|chercher|rechercher|vérifier|regarder|ouvrir|ajouter|retirer|enlever)\b[^.!?\n]{0,60}"
 )
 # A sentence offering to add to, change, or check out the cart.
 _CART_OFFER = re.compile(
@@ -553,6 +806,7 @@ def _without_cart_offers(message: str) -> str:
 # A reply line that rules a product out ("for iPhones only, not compatible").
 _UNFIT = re.compile(
     r"(?i)\b(?:not compatible|incompatible|won't fit|will not fit|does not fit|doesn't fit|"
+    r"won't work|will not work|does not work|doesn't work|ne fonctionne(?:ra)? pas|"
     r"pas compatible|non compatible|ne convient pas|only for iphones?|iphones? only|pour iphone uniquement)\b"
 )
 
@@ -636,6 +890,8 @@ class Assistant:
         graph.add_conditional_edges("act", self._after_tool, ["collect", "act", "think"])
         graph.add_conditional_edges("collect", self._after_tool, ["collect", "act", "think"])
         graph.add_edge("finish", END)
+        # The uncompiled loop, so the team graph can run it as its researcher.
+        self.builder = graph
         self.graph = graph.compile(checkpointer=saver)
 
     @staticmethod
@@ -657,12 +913,7 @@ class Assistant:
         """Load what earlier turns of this chat learned."""
         if not request.prior_turn_id or not self.owns(request.prior_turn_id):
             return {}
-        prior = self.graph.get_state(self.config(request.prior_turn_id)).values
-        return {
-            key: prior.get(key)
-            for key in ("memory", "products", "categories", "price_filter", "cart", "amounts", "recommended")
-            if prior.get(key) is not None
-        }
+        return carried_from(self.graph.get_state(self.config(request.prior_turn_id)).values)
 
     def _context_note(self, state) -> str:
         lines = []
@@ -713,7 +964,6 @@ class Assistant:
         if language:
             name = _LANGUAGE_NAMES[language]
             notes.append(f"The shopper's latest message is in {name}: write your answer in {name}.")
-        notes.append("Include plan in your first tool call for this message.")
         return "\n".join(n for n in notes if n)
 
     def _messages(self, state) -> list[dict]:
@@ -756,28 +1006,44 @@ class Assistant:
 
     def think(self, state):
         started = perf_counter()
+        queued = state.get("queue") or []
+        if queued:
+            # Calls the model already chose before this loop ran (at the
+            # planner step) run first, without another model call.
+            names = ", ".join(call["name"] for call in queued)
+            return {"events": _event(
+                state, "model_chose", f"{names} ({'searched from the plan' if state.get('queue_origin') == 'plan' else 'chosen at the planner step'})", started,
+                {"calls": [{"name": c["name"], "arguments": _shown_args(c["arguments"])} for c in queued]},
+            )}
+        if state.get("code_only"):
+            # A search run from the plan: the calls ran; there is no model step.
+            return {
+                "final": {"message": "", "picks": [], "product_ids": [], "source": "code"},
+                "events": _event(state, "research_done", f"{len(state.get('turn_seen') or [])} products found", started),
+            }
         steps = state.get("steps", 0) + 1
-        first = not state.get("planned")
-        runaway = steps >= MAX_STEPS
+        # A model that asks again for a result it already has is looping:
+        # after the second repeat it may only answer.
+        looping = state.get("repeats", 0) >= 2
+        runaway = steps >= MAX_STEPS or looping
         messages = self._messages(state)
         if runaway:
             messages.append(
                 {
                     "role": "user",
-                    "content": "(Assistant note: this message has taken many steps. Answer the shopper now with what you read.)",
-                }
-            )
-        elif first and steps > 1:
-            # Asked once, at no extra model call: the plan rides with the next tools.
-            messages.append(
-                {
-                    "role": "user",
-                    "content": "(Assistant note: fill the plan field of your next tool call, so every part of the request is covered.)",
+                    "content": "(Assistant note: you repeated a call whose result you already have. Answer the shopper now with what you read, covering every part.)"
+                    if looping
+                    else "(Assistant note: this message has taken many steps. Answer the shopper now with what you read.)",
                 }
             )
         try:
             # The same tool list every step keeps Ollama's cached prompt prefix valid.
-            result = self.model.chat(messages, [TOOLS[-1]] if runaway else TOOLS)
+            tools = [ANSWER_TOOL] if runaway else TOOLS
+            limit = state.get("reply_limit")
+            if limit and "limit" in inspect.signature(self.model.chat).parameters:
+                result = self.model.chat(messages, tools, limit=limit)
+            else:
+                result = self.model.chat(messages, tools)
         except ModelUnavailable as error:
             if not state.get("tools"):
                 return {"handoff": str(error), "events": _event(state, "model_unavailable", str(error), started)}
@@ -810,9 +1076,6 @@ class Assistant:
             plan_args, replan = None, plan_args
         if plan_args is not None:
             update |= self._plan_update(state, plan_args, started)
-            state = state | update
-        elif first and steps > 1:
-            update |= {"planned": True, "plan": None, "events": _event(state, "plan_skipped", "the model did not plan", started)}
             state = state | update
         if (plan_args is not None or replan) and not calls:
             # A plan with no research call beside it (a plan tool, or a search
@@ -863,7 +1126,10 @@ class Assistant:
         return update | {
             "queue": calls,
             "messages": messages,
-            "events": _event(state, "model_chose", f"{names} ({self._timing()})", started),
+            "events": _event(
+                state, "model_chose", f"{names} ({self._timing()})", started,
+                self._usage() | {"calls": [{"name": c["name"], "arguments": _shown_args(c["arguments"])} for c in calls]},
+            ),
         }
 
     @staticmethod
@@ -910,6 +1176,15 @@ class Assistant:
             return False
         return bool(_MONEY.search(text)) or len(text) > FINAL_TEXT_CHARS
 
+    def _usage(self) -> dict:
+        """Tokens and seconds of the last model step, when Ollama reported them."""
+        usage = getattr(self.model, "last_usage", None) or {}
+        if not usage.get("reply_tokens") and not usage.get("prompt_tokens"):
+            return {"seconds": round(self.model.last_seconds or 0, 2)} if getattr(self.model, "last_seconds", None) else {}
+        return {"tokens": {k: usage[k] for k in ("prompt_tokens", "reply_tokens", "prompt_s", "reply_s") if k in usage}} | (
+            {"model": usage["model"]} if usage.get("model") else {}
+        )
+
     def _timing(self) -> str:
         """Seconds for the last model step, split into prompt reading and writing."""
         text = f"{self.model.last_seconds or 0:.1f} s"
@@ -924,52 +1199,21 @@ class Assistant:
         return text
 
     def _plan_update(self, state, arguments, started):
-        """Store the model's plan; its summary goes back with the next tool result."""
-        plan = self._clean_plan(arguments)
-        lines = []
-        for number, part in enumerate(plan["parts"], 1):
-            line = f"Part {number}: {part['need']}"
-            if part["must"]:
-                line += " (must: " + ", ".join(part["must"]) + ")"
-            if part.get("max_price_tnd"):
-                line += f" (budget {part['max_price_tnd']:g} DT)"
-            if part.get("goes_with"):
-                line += f" (goes with {part['goes_with']})"
-            lines.append(line)
-        summary = "; ".join(lines) or "no product to find"
+        """Store a plan the model wrote; its summary goes back with the next tool result."""
+        plan = clean_plan(arguments)
+        summary = plan_summary(plan)
         language = plan["language"] or state.get("locale") or "en"
-        note = (
-            f"Plan saved. {summary}. Research every part with the tools, then answer every part "
-            f"in {({'fr': 'French', 'ar': 'Arabic'}).get(language, 'English')}."
-        )
         return {
             "plan": plan,
             "planned": True,
             "locale": language,
-            "plan_note": note,
-            "events": _event(state, "model_planned", f"{summary} ({self._timing()})", started),
+            "plan_note": plan_note(plan, language),
+            "events": _event(state, "model_planned", f"{summary} ({self._timing()})", started, self._usage() | {"plan": plan}),
         }
 
-    def _clean_plan(self, arguments) -> dict:
-        language = str(arguments.get("language") or "").lower()[:2]
-        if language not in {"en", "fr", "ar"}:
-            language = None
-        parts = []
-        raw = arguments.get("parts")
-        for part in raw if isinstance(raw, list) else []:
-            if not isinstance(part, dict) or not str(part.get("need") or "").strip():
-                continue
-            clean = {
-                "need": " ".join(str(part["need"]).split())[:120],
-                "must": [" ".join(str(m).split())[:60] for m in (part.get("must") or []) if str(m).strip()][:6],
-            }
-            budget = _number(part.get("max_price_tnd"))
-            if budget:
-                clean["max_price_tnd"] = budget
-            if str(part.get("goes_with") or "").strip():
-                clean["goes_with"] = " ".join(str(part["goes_with"]).split())[:120]
-            parts.append(clean)
-        return {"language": language, "parts": parts[:5]}
+    @staticmethod
+    def _clean_plan(arguments) -> dict:
+        return clean_plan(arguments)
 
     # ---- the answer gate -------------------------------------------------
 
@@ -979,7 +1223,7 @@ class Assistant:
         message = str(args.get("message") or result["content"] or "").strip()
         picks = self._picks(args)
         problems = []
-        unsupported = claims_supported(message, self._allowed_amounts(state))
+        unsupported = self._unsupported(message, state)
         if unsupported:
             problems.append(
                 "these amounts do not appear on any page you read or in the shopper's messages: "
@@ -994,13 +1238,35 @@ class Assistant:
                 + ". Answer each one, even if only to say nothing matched and give the closest options"
             )
         # Product ids in the text are removed below, in code: a rewrite would
-        # cost a whole model step for something a regex does.
+        # cost a whole model step for something a regex does. So are part
+        # labels leading a sentence; one left inside a sentence is sent back.
+        message = without_labels(message)
         shown = self._shown_ids(state, message)
+        label = _INTERNAL_LABEL.search(message)
+        if label:
+            problems.append(
+                f'your reply says "{label.group(0)}": the shopper never saw the plan or the agents. Name each product '
+                "or what it is for in plain words, with no part numbers"
+            )
         guess = _GUESS.search(message)
         if guess:
             problems.append(
                 f'"{guess.group(0)}" states something from outside the pages you read. State only what '
                 "the pages say; when a page does not list a spec, say that it does not list it"
+            )
+        claimed = _CLAIMED_CHANGE.search(message)
+        if claimed and not any(t.get("name") in {"add_to_cart", "remove_from_cart"} for t in [*state.get("tools", []), *state.get("tools_all", [])]):
+            # Only a cart tool changes the cart: a reply must not report a change that never ran.
+            problems.append(
+                f'your reply says "{claimed.group(0)}" but no add_to_cart or remove_from_cart ran in this message. '
+                "If the shopper asked for that change, call the tool now; otherwise do not say it happened"
+            )
+        promise = _PROMISE.search(message)
+        if promise:
+            # A reply that still means to search is a step, not an answer.
+            problems.append(
+                f'your reply says "{promise.group(0)}" but the answer ends your turn. Call the tools for '
+                "what is left now, then answer every part in one reply"
             )
         expected = (state.get("plan") or {}).get("language") or language_of(
             TurnRequest.model_validate(state["request"]).message
@@ -1038,7 +1304,10 @@ class Assistant:
                 "open_cart": bool(args.get("open_cart")),
                 "source": source,
             },
-            "events": _event(state, "model_answered", f"{sum(len(p['product_ids']) for p in picks)} products, {self._timing()}", started),
+            "events": _event(
+                state, "model_answered", f"{sum(len(p['product_ids']) for p in picks)} products, {self._timing()}", started,
+                self._usage() | {"picks": picks},
+            ),
         }
 
     @staticmethod
@@ -1066,8 +1335,26 @@ class Assistant:
         parts = (state.get("plan") or {}).get("parts") or []
         if len(parts) < 2:
             return []
-        covered = {pick["part"] for pick in picks if pick["product_ids"]}
-        text = f" {spec_text(message)} "
+        # Picks cover a part only when the reply names one of them: the shopper
+        # reads the reply, and a product it does not name gets no card.
+        named = set(Assistant._mentioned_ids(state, message, limit=12))
+        covered = {pick["part"] for pick in picks if named & set(pick["product_ids"])}
+        # A part is answered in a sentence that names a product or says none
+        # fits; "for a monitor, I need to search" only mentions it.
+        sentences = []
+        for chunk in re.split(r"(?<=[.!?])\s+|\n", message):
+            if not chunk.strip():
+                continue
+            # A lead-in ("For the monitor:") belongs with the line after it.
+            if sentences and sentences[-1].rstrip().endswith(":"):
+                sentences[-1] += " " + chunk
+            else:
+                sentences.append(chunk)
+        text = " ".join(
+            f" {spec_text(s)} "
+            for s in sentences
+            if _ABSENT.search(s) or Assistant._mentioned_ids(state, s)
+        )
         needs = [set(spec_text(part["need"]).split()) for part in parts]
         missing = []
         for number, part in enumerate(parts, 1):
@@ -1086,18 +1373,38 @@ class Assistant:
     @staticmethod
     def _shown_ids(state, message) -> list[str]:
         ids = set(state.get("products", {}))
-        shown = re.findall(r"(?i)\b(?:id|réf|ref)\s*[:#°]?\s*(\d{3,})", message)
+        shown = re.findall(r"(?i)\b(?:id|réf|ref|référence|reference|product|produit)\s*[:#°]?\s*(\d{3,})", message)
         shown += [token for token in re.findall(r"\b\d{3,7}\b", message) if token in ids]
+        # "(2602, 169 DT)": an id opening a bracket before its price reads like
+        # a price with a decimal comma, but a known id there is an id.
+        leading = [token for token in re.findall(r"[(\[]\s*(\d{3,7})\s*,\s", message) if token in ids]
         prices = {m.group(0) for m in _MONEY.finditer(message)}
-        return [i for i in dict.fromkeys(shown) if not any(i in p for p in prices)]
+        return [*dict.fromkeys(leading), *(i for i in dict.fromkeys(shown) if i not in leading and not any(i in p for p in prices))]
 
     @staticmethod
     def _strip_ids(message, ids) -> str:
         for ident in ids:
-            message = re.sub(rf"\s*[(\[]\s*(?:(?:product|produit)\s+)?(?:id|réf|ref)?\s*[:#°]?\s*{ident}\s*[)\]]", "", message, flags=re.I)
-            message = re.sub(rf"(?i)\b(?:id|réf|ref)\s*[:#°]?\s*{ident}\b[,;]?\s*", "", message)
+            message = re.sub(rf"([(\[])\s*{ident}\s*,\s*", r"\1", message)
+            message = re.sub(rf"\s*[(\[]\s*(?:(?:product|produit)\s+)?(?:id|réf|ref|référence|reference)?\s*[:#°]?\s*{ident}\s*[)\]]", "", message, flags=re.I)
+            message = re.sub(rf"(?i)\b(?:id|réf|ref|référence|reference)\s*[:#°]?\s*{ident}\b[,;]?\s*", "", message)
+            # "product 1701 (Samsung 970 EVO Plus)" reads "Samsung 970 EVO Plus".
+            message = re.sub(rf"(?i)\b(?:the\s+|le\s+)?(?:product|produit|item|article)\s+{ident}\s*\(([^()]+)\)", r"\1", message)
+            message = re.sub(rf"(?i)\b(?:product|produit|item|article)\s+{ident}\b\s*", "", message)
         return message
 
+    def _unsupported(self, message, state) -> list[str]:
+        """Amounts in a reply that no page or message shows.
+
+        A total is supported only when it is the sum (within 1 DT of rounding)
+        of two or three prices of products read in this message: a bundle's
+        price is arithmetic on read prices, not a new price. Any other amount
+        must appear on a page read or in the shopper's messages.
+        """
+        unsupported = claims_supported(message, self._allowed_amounts(state))
+        if not unsupported:
+            return []
+        sums = bundle_totals(state)
+        return [text for text in unsupported if not any(abs(a - s) <= 1000 for a in amounts_in(text) for s in sums)]
     # ---- tools -----------------------------------------------------------
 
     def _tool_result(self, state, name, payload, extra=None):
@@ -1120,10 +1427,11 @@ class Assistant:
         if name in {"search_products", "open_category", "open_product"} and signature in state.get("done_calls", []):
             # The same call twice in one message would read the same page again.
             return base | self._tool_result(state, name, {"note": "You already made this exact call for this message; use its result above."}) | {
-                "events": _event(state, "tool_repeated", name, started)
+                "repeats": state.get("repeats", 0) + 1,
+                "events": _event(state, "tool_repeated", name, started),
             }
         if name == "read_cart":
-            return base | {"pending": "cart", "job": {"tool": name, "args": args}, "events": _event(state, "tool", "read_cart", started)}
+            return base | {"pending": "cart", "job": {"tool": name, "args": args}, "events": _event(state, "tool", "read_cart", started, {"call": {"name": name, "arguments": {}}})}
         if name in {"add_to_cart", "remove_from_cart"}:
             items = self._cart_items(state, name, args)
             if isinstance(items, str):
@@ -1133,7 +1441,7 @@ class Assistant:
             return base | {
                 "pending": "cart_change",
                 "job": {"tool": name, "args": args, "items": items},
-                "events": _event(state, "tool", f"{name} {', '.join(item['id'] for item in items)}", started),
+                "events": _event(state, "tool", f"{name} {', '.join(item['id'] for item in items)}", started, {"call": {"name": name, "arguments": _shown_args(args)}}),
             }
         anchor = self._unread_anchor(state) if name in {"search_products", "open_category"} else None
         if anchor:
@@ -1165,6 +1473,12 @@ class Assistant:
                 return base | done | self._read(state, job, started, prefetch=upcoming)
             query = str(args.get("query") or "")
             require = _terms(args.get("require"))
+            # A search for a planned part is checked against that part's hard
+            # specs, as if the model had passed them in require.
+            part = None if require else self._plan_part(state, args)
+            if part:
+                require = checkable_specs(state["plan"]["parts"][part - 1].get("must"))
+                job["from_plan"] = part if require else None
             if name == "search_products" and "|" in query:
                 # Alternatives ("18W|20W") in the query empty the store's search;
                 # they become a requirement instead.
@@ -1178,6 +1492,23 @@ class Assistant:
             job |= {"query": query, "tried": [], "require": require, "auto_require": []}
             return base | done | self._read(state, job, started)
         return base | self._tool_result(state, name, {"error": f"Unknown tool {name}."})
+
+    @staticmethod
+    def _plan_part(state, args) -> int | None:
+        """The plan part a search is for: the one it names, or the only one.
+
+        A lone part that goes with another product is not assumed: the search
+        may be for that other product.
+        """
+        parts = (state.get("plan") or {}).get("parts") or []
+        number = args.get("part")
+        if isinstance(number, str) and number.strip().isdigit():
+            number = int(number)
+        if isinstance(number, (int, float)) and 1 <= number <= len(parts):
+            return int(number)
+        if len(parts) == 1 and not parts[0].get("goes_with"):
+            return 1
+        return None
 
     @staticmethod
     def _cart_items(state, name, args):
@@ -1225,19 +1556,26 @@ class Assistant:
         return None
 
     def _read(self, state, job, started, prefetch=()):
+        # Pages the team wants loaded ahead (the next part's first search) ride
+        # on this run's first page read, once.
+        ahead = [url for url in state.get("prefetch") or [] if url != job["url"]]
         requirements = Requirements(
             query=job["label"][:120],
             require_in_stock=False,
             directed=True,
-            prefetch=tuple(dict.fromkeys(prefetch))[:6],
+            prefetch=tuple(dict.fromkeys([*prefetch, *ahead]))[:6],
         )
         case = self.coordinator.start(requirements, start_url=job["url"], page_limit=2)
         return {
             "pending": "case",
             "child_case_id": case.case_id,
+            "prefetch": [],
             "job": job,
             "reads": state.get("reads", 0) + 1,
-            "events": _event(state, "tool", f"{job['tool']} → {job['url'].removeprefix(BASE_URL)}", started),
+            "events": _event(
+                state, "tool", f"{job['tool']} → {job['url'].removeprefix(BASE_URL)}", started,
+                {"call": {"name": job["tool"], "arguments": _shown_args(job.get("args"))}, "url": job["url"]},
+            ),
         }
 
     def _target(self, state, name, args, query=None):
@@ -1520,7 +1858,9 @@ class Assistant:
         original = job["query"]
         tried = {_query_key(t["query"]) for t in job["tried"]} | {_query_key(job.get("current_query") or original)}
         record = [*job["tried"], {"query": job.get("current_query") or original, "results": 0}]
-        _, specs = split_specs(original)
+        # Only specs a listing can show become filters: a bare number left
+        # from a model name ("Lesia Young 1") would rule out every product.
+        specs = [s for s in split_specs(original)[1] if _CHECKABLE.fullmatch(s)]
         for variant in search_variants(original):
             if _query_key(variant) in tried:
                 continue
@@ -1532,11 +1872,23 @@ class Assistant:
             next_job = job | {"url": target[0], "current_query": variant, "tried": record, "auto_require": require}
             return self._read(state, next_job, perf_counter())
         # Last resort: the store's own category whose name shares the most words.
-        words = set(spec_text(split_specs(original)[0]).split())
-        best, score = None, 0
+        # On a tie, the name with fewer words the search did not have: "meuble de
+        # bureau" opens "Bureau" rather than "Chaise de Bureau".
+        def content(text):
+            # "de", "pour", "the": a shared small word says nothing about the category.
+            return {w for w in spec_text(text).split() if len(w) > 2 and w not in _FR and w not in _EN}
+
+        words = content(split_specs(original)[0])
+        # The part's own need counts too: a search for "siège de bureau" that
+        # serves a "chaise ergonomique" opens the chairs, not the desks.
+        number = self._plan_part(state, job["args"])
+        if number:
+            words |= content((state["plan"]["parts"][number - 1].get("need") or ""))
+        best, score = None, (0, 0)
         for url, name in links.items():
-            overlap = len(words & set(spec_text(name).split()))
-            if overlap > score:
+            named = content(name)
+            overlap = (len(words & named), -len(named - words))
+            if overlap[0] and overlap > score:
                 best, score = (url, name), overlap
         if best and not job.get("category_tried"):
             url = page_target(best[0])
@@ -1605,6 +1957,8 @@ class Assistant:
         terms = [*job.get("require", []), *job.get("auto_require", [])]
         if terms:
             matches, near = job.get("matches", []), job.get("near", [])
+            if job.get("from_plan"):
+                payload["require_from"] = f"must of plan part {job['from_plan']}"
             payload |= {
                 "require": terms,
                 "pages_read": job.get("pages", 0) - len(job["tried"]),
@@ -1743,6 +2097,30 @@ class Assistant:
                 found.append((min(positions), key))
             elif pairs:
                 found.append((len(text[: min(pairs)].split()), key))
+        # A name several titles share ("MSI Cyborg 15 A13U" in each RAM variant)
+        # names the variant whose other title words the reply also says.
+        named = {key for _, key in found}
+        runs = {}
+        for key, words in titles.items():
+            if key in named:
+                continue
+            run = _longest_run(words, reply)
+            # Four words in a row, with a number and a word, that only a few titles
+            # hold in that order: a model name ("msi cyborg 15 a 13 u"), not a spec
+            # line many products share ("rtx 3050 4 g").
+            phrase = " " + " ".join(run) + " "
+            if (len(run) >= 4 and any(t.isdigit() for t in run) and any(not t.isdigit() and len(t) > 1 for t in run)
+                    and sum(phrase in f" {' '.join(w)} " for w in titles.values()) <= VARIANTS):
+                runs[key] = (len(run), len(set(words) & set(reply)), text.index(" " + " ".join(run) + " "))
+        picked = [str(i) for p in state.get("picks") or [] for i in (p.get("product_ids") or [])[:1]]
+        for place in sorted({at for _, _, at in runs.values()}):
+            here = {key: (size, overlap) for key, (size, overlap, at) in runs.items() if at == place}
+            top = max(here.values())
+            best = [key for key, score in here.items() if score == top]
+            if len(best) > 1:
+                best = [key for key in best if key in picked]
+            if len(best) == 1:
+                found.append((len(text[:place].split()), best[0]))
         return [key for _, key in sorted(found)][:limit]
 
     def _unfit_ids(self, state, message) -> set[str]:
@@ -1787,7 +2165,13 @@ class Assistant:
             rank = {key: n for n, key in enumerate(given)}
             pool.sort(key=lambda key: rank.get(key, len(rank) + named.index(key) if key in named else 99))
         parts = max(1, len((state.get("plan") or {}).get("parts") or []))
-        return pool[: PER_PART * min(parts, 2)]
+        pool = pool[: PER_PART * min(parts, 2)]
+        # Each pick the optimizer settled on gets its card when the reply talks
+        # about its part but the matcher found none of that part's products.
+        for ids in state.get("required_cards") or []:
+            if ids and not any(i in pool for i in ids) and ids[0] in products and ids[0] not in unfit:
+                pool.append(ids[0])
+        return pool
 
     def _summary(self, state, problem):
         locale = state.get("locale", "en")
@@ -1903,7 +2287,14 @@ class Assistant:
         if legacy or (self.fallback and not self.model.ready()):
             return self.fallback.start(request, legacy=legacy)
         turn_id = uuid4().hex
-        carried = self._carry(request)
+        state = self.initial_state(request, self._carry(request))
+        result = self.graph.invoke(state, self.config(turn_id))
+        if result.get("handoff") and self.fallback:
+            return self.fallback.start(request)
+        return self.view(turn_id, result)
+
+    def initial_state(self, request: TurnRequest, carried: dict) -> dict:
+        """A new turn's state: the message, what earlier turns learned, its context."""
         state = {
             "request": request.model_dump(mode="json"),
             "locale": language_of(request.message) or detect_locale(request.message, previous=None),
@@ -1913,13 +2304,10 @@ class Assistant:
             "turn_seen": [],
             "done_calls": [],
             "started_at": time(),
-            "events": [{"name": "turn_started", "reason": f"model {self.model.model}, build {BUILD}", "duration_ms": None}],
+            "events": [{"name": "turn_started", "reason": f"model {self.model.model}, build {BUILD}", "duration_ms": None, "at": 0}],
         } | carried
         state["context"] = self._context(state)
-        result = self.graph.invoke(state, self.config(turn_id))
-        if result.get("handoff") and self.fallback:
-            return self.fallback.start(request)
-        return self.view(turn_id, result)
+        return state
 
     def resume(self, turn_id, provided: TurnResult):
         if not self.owns(turn_id):

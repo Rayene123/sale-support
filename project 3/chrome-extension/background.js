@@ -6,6 +6,11 @@ const STORE_TABS = "https://www.tunisianet.com.tn/*";
 const activeReads = new Map();
 const prefetched = new Map();
 const recentDetails = new Map();
+// Pages the backend asked to load ahead for a later read (the next part's first
+// search while the model works on this part): used once by the next read of the
+// same page, whatever case asks for it, within a minute.
+const ahead = new Map();
+const AHEAD_MS = 60000;
 let cartWork = null;
 
 chrome.runtime.onInstalled.addListener(() => {
@@ -134,6 +139,9 @@ async function runStep(caseId) {
   for (const [url, item] of recentDetails) {
     if (now - item.at > 15000) recentDetails.delete(url);
   }
+  for (const [url, item] of ahead) {
+    if (now - item.at > AHEAD_MS) ahead.delete(url);
+  }
   const fresh = action.operation !== "browse";
   const reuse = action.operation === "inspect" && action.reason !== "inspect_fresh_listing" &&
     action.reason !== "inspect_current_page" && !action.reason.startsWith("retry_");
@@ -160,9 +168,13 @@ async function runStep(caseId) {
     }
     return item;
   }
-  const read = (reuse && cache.get(action.url)?.result) || load(action.url).result;
+  // A page loaded ahead serves this read once, unless the backend asked for a fresh look.
+  const reason = String(action.reason || "");
+  const early = reason === "inspect_fresh_listing" || reason === "inspect_current_page" || reason.startsWith("retry_") ? null : ahead.get(action.url);
+  ahead.delete(action.url);
+  const read = early?.result || (reuse && cache.get(action.url)?.result) || load(action.url).result;
   for (const url of current.prefetch_urls || []) {
-    if (!cache.has(url) && !recentDetails.has(url)) load(url, true);
+    if (!cache.has(url) && !recentDetails.has(url)) ahead.set(url, load(url, true));
   }
   const result = await read;
   cache.delete(action.url);
@@ -383,7 +395,9 @@ async function handle(message) {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
-  if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL("panel.html")) return;
+  // Only the extension's own pages: the side panel and the control room.
+  const page = String(sender.url || "").split("?")[0];
+  if (sender.id !== chrome.runtime.id || ![chrome.runtime.getURL("panel.html"), chrome.runtime.getURL("control.html")].includes(page)) return;
   handle(message).then(
     value => respond({ ok: true, value }),
     error => respond({ ok: false, error: error.message, status: error.status }),

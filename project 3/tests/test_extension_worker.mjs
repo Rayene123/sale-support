@@ -4,7 +4,6 @@ import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 
 import { CART, CHECKOUT, STORE, catalogPatterns, catalogUrl, captureInPage } from "../chrome-extension/retailer.js";
-import { stepCaption } from "../chrome-extension/graph-view.js";
 
 const EXTENSION = "dokmblpnaaemhmjpoeghookcbcgpcgdm";
 const PANEL = "chrome-extension://" + EXTENSION + "/panel.html";
@@ -23,7 +22,7 @@ globalThis.chrome = {
     id: EXTENSION,
     onInstalled: { addListener() {} },
     onMessage: { addListener(handler) { onMessage = handler; } },
-    getURL: () => PANEL,
+    getURL: path => "chrome-extension://" + EXTENSION + "/" + path,
     connectNative(host) {
       assert.equal(host, "com.specialist.langgraph");
       let receive;
@@ -120,12 +119,6 @@ test("checkout goes to the retailer only when the graph approves the newly read 
   }
 });
 
-test("the graph caption surfaces actual rejected checks", () => {
-  assert.match(stepCaption({
-    nodes: ["step"], reason: "0 verified", failed_checks: ["interface_mismatch"],
-  }), /interface doesn’t match/);
-});
-
 test("Connect starts the native backend without loopback or a pairing code", async () => {
   const before = bridgeCalls.length;
   const result = await send({ type: "connect" });
@@ -196,6 +189,36 @@ test("a current availability check bypasses the inspection cache", async () => {
   }
 });
 
+test("a page loaded ahead for the next part serves its first read once", async () => {
+  const first = STORE + "/recherche?s=pc+portable";
+  const next = STORE + "/recherche?s=souris";
+  const pending = [
+    { kind: "page", operation: "browse", reason: "assistant_read_listing", url: first, action_id: "a1", revision: 1 },
+    { kind: "page", operation: "browse", reason: "assistant_read_listing", url: next, action_id: "a2", revision: 1 },
+    { kind: "page", operation: "browse", reason: "assistant_read_listing", url: next, action_id: "a3", revision: 1 },
+  ];
+  let step = 0;
+  bridgeReply = request => {
+    if (request.method === "GET") {
+      step += 1;
+      return { pending: pending[step - 1], prefetch_urls: step === 1 ? [next] : [] };
+    }
+    return { status: "complete" };
+  };
+  try {
+    const before = browserCalls.filter(([kind]) => kind === "capture").length;
+    await send({ type: "step", id: ID });
+    await send({ type: "step", id: "e".repeat(32) });
+    const urls = () => browserCalls.filter(([kind]) => kind === "capture").slice(before).map(([, args]) => args[0]);
+    // The next part's search was loaded once, ahead, and its read used that load.
+    assert.deepEqual(urls(), [first, next]);
+    // A later read of the same page loads it again.
+    await send({ type: "step", id: "d".repeat(32) });
+    assert.deepEqual(urls(), [first, next, next]);
+  } finally {
+    bridgeReply = null;
+  }
+});
 test("catalog capture keeps current retailer category links and drops foreign navigation", async () => {
   const url = STORE + "/recherche?s=tondeuse";
   const html = "<main><div id=\"js-product-list\"></div></main>";

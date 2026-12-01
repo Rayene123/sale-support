@@ -27,6 +27,7 @@ from .response import OllamaResponseWriter, render_response
 from .tunisianet import page_target
 from .verifier import CatalogVerifier, set_identity_judge, verified_case_view
 from .shopping_answer import case_facts, project_cards
+from .team import Team
 
 BODY_LIMIT = 2_500_000
 EXTENSION_ORIGIN = "chrome-extension://dokmblpnaaemhmjpoeghookcbcgpcgdm"
@@ -211,8 +212,9 @@ def open_bridge(
             response_model,
         )
         rules = Conversation(bridge.coordinator, saver, language)
+        # Every model turn runs through the agent team; the assistant's loop is its researcher.
         bridge.conversation = (
-            Assistant(bridge.coordinator, saver, agent, fallback=rules)
+            Team(Assistant(bridge.coordinator, saver, agent, fallback=rules), saver)
             if agent is not None
             else rules
         )

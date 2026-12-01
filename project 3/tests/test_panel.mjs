@@ -271,3 +271,15 @@ test("every product name links to its page and its photo goes under the line tha
   assert.ok(list.childNodes[0].childNodes.includes(photos[0]) && list.childNodes[1].childNodes.includes(photos[1]));
   assert.deepEqual(reply.shownCards, [0, 1]);
 });
+
+test("each card in a two-product reply is linked where the reply names it", () => {
+  const cards = [
+    { title: "Caméra de surveillance Externe XIAOMI CW300 Smart", url: "https://www.tunisianet.com.tn/camera-de-surveillance/76543-camera.html" },
+    { title: "Pc Portable Gamer MSI Cyborg 15 A13U / i7-13620H / RTX 3050 4G / 32 Go DDR5 / 512 Go SSD / Noir", url: "https://www.tunisianet.com.tn/pc-portable-tunisie/99812-pc.html" },
+  ];
+  const text = "The XIAOMI CW300 Smart security camera is 279 DT. The MSI Cyborg 15 A13U gaming laptop with RTX 3050 and 32 GB RAM costs 4859 DT.";
+  const spans = findNames(text, nameIndex(cards)).map(span => [text.slice(span.start, span.end), span.card]);
+  // Every card is linked, the laptop first at its model name.
+  assert.deepEqual([...new Set(spans.map(([, card]) => card))], [0, 1]);
+  assert.ok(spans.find(([, card]) => card === 1)[0].includes("Cyborg 15 A13U"));
+});

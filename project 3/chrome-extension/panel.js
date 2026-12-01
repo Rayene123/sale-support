@@ -1,5 +1,5 @@
-import { buildGraph, stepCaption } from "./graph-view.js";
-import { dinars, fieldLabel, renderReply, stepText, storeLink, turnSteps } from "./chat-format.js";
+import { dinars, fieldLabel, renderReply, storeLink, turnSteps, workLine } from "./chat-format.js";
+import { marksInPage, productId, readTilesInPage, tileMarks } from "./page-marks.js";
 import { TurnFlow } from "./turn-flow.js";
 import { typeOut } from "./typewriter.js";
 
@@ -7,23 +7,19 @@ const $ = id => document.getElementById(id);
 const composer = $("chat-form");
 const input = $("chat-text");
 const connectButton = $("show-connection");
-const slider = $("graph-step");
-const nav = [...document.querySelectorAll("[data-view]")];
 // A chat left this long stays readable, but the next message starts fresh,
 // so an old request never steers a new one.
 const STALE_CHAT_MS = 2 * 60 * 60 * 1000;
 
 let online = false;
-let page = "research";
+let cartOpen = false;
+let marksTab = null;
 let messages = [];
 let cartState;
 let readingCart = false;
 let compareInProgress = false;
 let checkoutOpened = false;
 let live;
-let selectedTrace;
-let drawnGraph;
-let traceVersion = 0;
 let cartDirty = false;
 let lastCartRead = 0;
 let profile = {};
@@ -120,71 +116,67 @@ async function save() {
 function workSummary(work) {
   const details = element("details", undefined, "work");
   const count = work.steps.length;
-  details.append(element("summary", "Worked for " + work.seconds + " s, " + count + (count === 1 ? " step" : " steps")));
+  details.append(element("summary", workLine(work.seconds, count)));
   const list = element("ol");
   for (const step of work.steps) list.append(element("li", step));
   details.append(list);
   return details;
 }
 
-function productCard(card, language, index = 0) {
-  const node = element("article", undefined, "card");
-  node.style.setProperty("--i", String(index));
-  if (index === 0) node.append(element("span", language === "fr" ? "Meilleur choix" : "Top pick", "badge"));
-  const image = storeLink(card.image || "");
-  if (image) {
-    const picture = element("img", undefined, "card-image");
-    picture.src = image;
-    picture.alt = "";
-    picture.loading = "lazy";
-    picture.addEventListener("error", () => picture.replaceWith(element("div", undefined, "card-image empty")));
-    node.append(picture);
-  } else {
-    node.append(element("div", undefined, "card-image empty"));
+/** Products the reply does not name: a short plain list, name and price. */
+function alternatives(cards, language) {
+  const list = element("ul", undefined, "alternatives");
+  for (const card of cards) {
+    const item = element("li");
+    item.append(storeAnchor(card.url, card.title) || card.title);
+    const line = productLine(card, language);
+    if (line) item.append(element("span", " · " + line, "quiet"));
+    list.append(item);
   }
-  const title = element("h3", undefined, "card-title");
-  const titleLink = storeAnchor(card.url, card.title);
-  title.append(titleLink || card.title);
-  node.append(title);
-  const facts = card.facts || [];
-  const pills = element("div", undefined, "pills");
-  const price = facts.find(fact => fact.field === "price_millimes");
-  const priceText = price ? dinars(price.value) : card.price;
-  if (priceText) pills.append(element("span", priceText, "pill price"));
-  const stock = stockText(facts, card.stock, language);
-  if (stock) pills.append(element("span", stock.text, "pill " + (stock.available ? "stock" : "muted")));
-  node.append(pills);
-  const view = storeAnchor(card.url, "View on Tunisianet", "card-link");
-  if (view) node.append(view);
-  return node;
+  return list;
 }
 
-/** The photo, price and stock shown right under a product's name in a reply. */
+/** "2 799 DT · In stock" for a product, from what the pages said. */
+function productLine(card, language) {
+  const facts = card.facts || [];
+  const price = facts.find(fact => fact.field === "price_millimes");
+  const stock = stockText(facts, card.stock, language);
+  return [price ? dinars(price.value) : card.price, stock?.text].filter(Boolean).join(" · ");
+}
+
+/** The small photo and price line right under a product's name in a reply. */
 function productPhoto(card, language) {
   const node = element("div", undefined, "product-inline");
   const image = storeLink(card.image || "");
   if (image) {
     const picture = element("img", undefined, "product-photo");
     picture.src = image;
-    picture.alt = card.title;
+    picture.alt = "";
     picture.loading = "lazy";
     picture.addEventListener("error", () => picture.remove());
     const link = storeAnchor(card.url, undefined, "photo-link");
     if (link) {
+      link.title = card.title;
       link.append(picture);
       node.append(link);
     } else {
       node.append(picture);
     }
   }
-  const facts = card.facts || [];
-  const pills = element("div", undefined, "pills");
-  const price = facts.find(fact => fact.field === "price_millimes");
-  const priceText = price ? dinars(price.value) : card.price;
-  if (priceText) pills.append(element("span", priceText, "pill price"));
-  const stock = stockText(facts, card.stock, language);
-  if (stock) pills.append(element("span", stock.text, "pill " + (stock.available ? "stock" : "muted")));
-  node.append(pills);
+  const text = element("div", undefined, "product-text");
+  const line = productLine(card, language);
+  if (line) text.append(element("span", line, "product-line"));
+  const id = productId(card.url);
+  if (id) {
+    const show = element("button", language === "fr" ? "Voir sur la page" : "Show on page", "text-action show-on-page");
+    show.type = "button";
+    show.addEventListener("click", event => {
+      event.stopPropagation();
+      void showOnPage(id);
+    });
+    text.append(show);
+  }
+  node.append(text);
   return node;
 }
 
@@ -257,14 +249,10 @@ function messageNode(message) {
   const cards = message.cards || [];
   const reply = renderReply(document, message.text, cards, { productBlock: card => productPhoto(card, message.language) });
   bubble.append(reply);
-  // A product the reply names shows its photo under its name; the others keep a card.
+  // A product the reply names shows its photo under its name; the others are listed plainly.
   const shown = new Set(reply.shownCards || []);
   const rest = cards.filter((_, index) => !shown.has(index));
-  if (rest.length) {
-    const row = element("div", undefined, "cards");
-    rest.forEach((card, index) => row.append(productCard(card, message.language, shown.size ? 1 : index)));
-    bubble.append(row);
-  }
+  if (rest.length) bubble.append(alternatives(rest, message.language));
   if (cards.length) {
     const evidence = sources(cards);
     if (evidence) bubble.append(evidence);
@@ -272,13 +260,10 @@ function messageNode(message) {
   if (message.turnId) {
     const trace = element("button", undefined, "trace-icon");
     trace.type = "button";
-    trace.title = "View the steps of this answer";
-    trace.setAttribute("aria-label", "View the steps of this answer");
+    trace.title = "Watch this answer in the control room";
+    trace.setAttribute("aria-label", "Watch this answer in the control room");
     trace.append(icon("M4 6h16M4 12h10M4 18h6"));
-    trace.addEventListener("click", () => {
-      selectView("graph");
-      openTrace(message.turnId, message.label);
-    });
+    trace.addEventListener("click", () => openControlRoom(message.turnId));
     bubble.append(trace);
   }
   return bubble;
@@ -323,7 +308,7 @@ function refreshChat() {
 // ---- the running turn ----------------------------------------------------------
 
 function showLive() {
-  const bubble = element("article", undefined, "message assistant live");
+  const bubble = element("div", undefined, "message assistant live");
   const steps = element("ol", undefined, "live-steps");
   const now = element("div", undefined, "live-now");
   const dots = element("span", undefined, "dots");
@@ -344,6 +329,7 @@ function showLive() {
   const started = Date.now();
   const timer = setInterval(() => { time.textContent = Math.round((Date.now() - started) / 1000) + " s"; }, 1000);
   live = { bubble, steps, label, timer, shimmer };
+  document.body.classList.add("working");
   scrollChat();
 }
 
@@ -352,6 +338,7 @@ function hideLive() {
   clearInterval(live.timer);
   live.bubble.remove();
   live = undefined;
+  document.body.classList.remove("working");
 }
 
 /** What the agent is doing now, in a few words, from its latest event. */
@@ -375,6 +362,7 @@ function livePhase(event) {
 const ui = {
   started(text) {
     clearErrors();
+    void clearMarks();
     if (text) void addMessage({ role: "user", text });
     showLive();
     refreshChat();
@@ -382,7 +370,7 @@ const ui = {
   progress(events) {
     if (!live) return;
     const steps = turnSteps(events);
-    live.steps.replaceChildren(...steps.slice(-4).map((step, index, shown) => {
+    live.steps.replaceChildren(...steps.slice(-3).map((step, index, shown) => {
       const item = element("li", step);
       if (index === shown.length - 1) item.className = "current";
       return item;
@@ -405,7 +393,8 @@ const ui = {
       label,
       work: steps.length ? { seconds, steps } : undefined,
     }, { animate: !stopped });
-    if (turn.view === "cart") selectView("cart");
+    if (turn.view === "cart") openCart(true);
+    if (!stopped) void markPage(turn.answer?.cards || [], turn.answer?.language);
     // The agent changed the cart: read it again so the count and the Cart tab follow.
     if ((turn.events || []).some(event => event.name === "cart_changed")) cartDirty = true;
   },
@@ -422,8 +411,7 @@ const ui = {
     hideLive();
     refreshChat();
     // After a turn the cart may have changed (the agent may have read it).
-    if (online && (cartDirty || page === "cart")) void readCart(true);
-    if (page === "graph") renderTurnList();
+    if (online && (cartDirty || cartOpen)) void readCart(true);
   },
 };
 
@@ -485,23 +473,23 @@ $("new-chat").addEventListener("click", async () => {
 
 // ---- views ---------------------------------------------------------------------
 
-function selectView(next) {
-  page = next;
-  for (const button of nav) {
-    const active = button.dataset.view === page;
-    button.setAttribute("aria-pressed", String(active));
-    $(button.dataset.view).hidden = !active;
-  }
-  if (online && page === "cart" && !checkoutOpened && Date.now() - lastCartRead > 15000) void readCart();
-  if (page === "graph") renderTurnList();
+function openCart(open) {
+  cartOpen = open;
+  $("cart").hidden = !open;
+  $("cart-pill").setAttribute("aria-expanded", String(open));
+  if (open && online && !checkoutOpened && Date.now() - lastCartRead > 15000) void readCart();
 }
 
-for (const button of nav) button.addEventListener("click", () => selectView(button.dataset.view));
+$("cart-pill").addEventListener("click", () => openCart(!cartOpen));
+$("close-cart").addEventListener("click", () => openCart(false));
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && cartOpen) openCart(false);
+});
 
 connectButton.addEventListener("click", async () => {
   try {
     await connect();
-    if (page === "research") input.focus();
+    input.focus();
   } catch (error) {
     void addMessage({ role: "error", text: error.message });
   }
@@ -518,8 +506,8 @@ function renderCart() {
   const state = cartState;
   const snapshot = state?.snapshot;
   const itemCount = snapshot?.items.reduce((total, item) => total + item.quantity, 0) || 0;
-  $("nav-quantity").textContent = String(itemCount);
-  $("nav-quantity").hidden = !itemCount;
+  $("nav-quantity").textContent = itemCount ? itemCount + " · " + (snapshot.total || snapshot.subtotal || "") : "Cart";
+  $("cart-pill").classList.toggle("filled", itemCount > 0);
   $("refresh-cart").disabled = readingCart || compareInProgress || agentBusy;
   $("refresh-cart").classList.toggle("spinning", readingCart);
   const ready = Boolean(state) && ["review", "changed"].includes(state.status) && !compareInProgress && !readingCart && !agentBusy;
@@ -527,7 +515,7 @@ function renderCart() {
   $("agent-buy").disabled = !ready;
   $("checkout").textContent = compareInProgress && !agentBusy ? "Rechecking cart…" : "Checkout myself";
   if (!state) {
-    $("cart-status").textContent = readingCart ? "Reading your Tunisianet cart…" : "Open this tab to read your cart.";
+    $("cart-status").textContent = readingCart ? "Reading your Tunisianet cart…" : "Not read yet.";
     return;
   }
   const time = new Date(state.checked_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -537,28 +525,22 @@ function renderCart() {
   const items = $("cart-items");
   items.replaceChildren();
   for (const item of snapshot.items) {
-    const row = element("article", undefined, "cart-row");
-    row.append(element("h3", item.name));
-    if (item.variant) row.append(element("p", item.variant, "meta"));
-    const info = [item.quantity + (item.quantity === 1 ? " unit" : " units")];
-    if (item.unit_price) info.push(item.unit_price + " each");
-    if (item.line_total && item.quantity > 1) info.push(item.line_total + " in total");
-    row.append(element("p", info.join(" · "), "meta"));
-    const link = storeAnchor(item.url, "View on Tunisianet", "card-link");
-    if (link) row.append(link);
+    const row = element("li", undefined, "cart-row");
+    row.append(storeAnchor(item.url, item.name, "cart-name") || element("span", item.name, "cart-name"));
+    const info = [item.quantity + " ×" + (item.unit_price ? " " + item.unit_price : "")];
+    if (item.variant) info.push(item.variant);
+    row.append(element("span", info.join(" · "), "quiet"));
     items.append(row);
   }
-  const summary = $("cart-summary");
-  summary.replaceChildren();
-  const totals = element("dl", undefined, "totals");
+  const totals = $("cart-summary");
+  totals.replaceChildren();
   for (const [title, value] of [["Subtotal", snapshot.subtotal], ["Delivery", snapshot.delivery], ["Total", snapshot.total]]) {
     if (!value) continue;
     const row = element("div", undefined, title === "Total" ? "grand" : undefined);
     row.append(element("dt", title), element("dd", value));
     totals.append(row);
   }
-  summary.append(totals);
-  summary.hidden = !totals.childElementCount;
+  totals.hidden = !totals.childElementCount;
   const guidance = {
     empty: "Add items on Tunisianet and the cart will update here.",
     changed: "Your cart changed during the recheck. Review the updated items and total before continuing.",
@@ -591,7 +573,7 @@ async function readCart(explicit = false) {
     const after = cartCount();
     if (before !== null && after !== before) toast(after > before ? "Cart updated · " + after + (after === 1 ? " item" : " items") : "Cart updated");
   } catch (error) {
-    if (page === "cart") cartError(error);
+    if (cartOpen) cartError(error);
   } finally {
     readingCart = false;
     renderCart();
@@ -839,76 +821,76 @@ $("agent-continue").addEventListener("click", async () => {
 });
 $("agent-close").addEventListener("click", () => { $("agent").hidden = true; });
 
-// ---- trace -------------------------------------------------------------------------
+// ---- control room and page marks -------------------------------------------------
 
-function renderTurnList() {
-  const list = $("turn-list");
-  list.replaceChildren();
-  $("graph-empty").hidden = flow.runs.length > 0;
-  $("trace").hidden = true;
-  list.hidden = false;
-  for (const run of flow.runs) {
-    const item = element("li");
-    const button = element("button", undefined, "turn-row");
-    button.type = "button";
-    button.append(element("span", run.label, "turn-label"));
-    if (run.at) button.append(element("span", new Date(run.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }), "count"));
-    button.addEventListener("click", () => openTrace(run.id, run.label));
-    item.append(button);
-    list.append(item);
-  }
+function openControlRoom(turnId) {
+  const target = turnId || flow.turnId || flow.lastTurn || flow.runs[0]?.id || "";
+  void chrome.tabs.create({ url: chrome.runtime.getURL("control.html") + (target ? "?turn=" + target : "") });
 }
 
-function renderStep() {
-  if (!selectedTrace || !drawnGraph) return;
-  const index = Number(slider.value);
-  const step = selectedTrace.steps[index];
-  if (!step) return;
-  drawnGraph.highlight(step.nodes, selectedTrace.steps[index - 1]?.nodes || []);
-  $("step-count").textContent = index + 1 + " / " + selectedTrace.steps.length;
-  $("step-detail").textContent = stepCaption(step) + (step.duration_ms == null ? "" : " · " + step.duration_ms + " ms");
+$("control-room").addEventListener("click", () => openControlRoom());
+
+/** The active tab, when it is a Tunisianet page the panel may mark. */
+async function storeTab() {
+  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
+  return tab?.url?.startsWith("https://www.tunisianet.com.tn/") ? tab : null;
 }
 
-async function openTrace(turnId, label) {
-  const version = ++traceVersion;
-  $("trace-error").hidden = true;
+async function inPage(tabId, func, args = []) {
+  const [result] = await chrome.scripting.executeScript({ target: { tabId }, func, args });
+  return result?.result;
+}
+
+function showMarksNote(on) {
+  $("marks-note").hidden = !on;
+  $("plain-note").hidden = on;
+}
+
+// After an answer, the products it names are marked on the listing the
+// shopper is looking at: matched by product id or URL, never by name.
+async function markPage(cards, language) {
   try {
-    const result = await send("trace", { id: turnId, kind: "turn" });
-    if (traceVersion !== version) return;
-    $("turn-list").hidden = true;
-    $("graph-empty").hidden = true;
-    $("trace").hidden = false;
-    $("trace-title").textContent = label || "Turn";
-    const timeline = $("timeline");
-    timeline.replaceChildren();
-    for (const event of result.timeline || []) {
-      const text = stepText(event);
-      if (!text) continue;
-      const item = element("li", text);
-      if (event.duration_ms != null && event.duration_ms >= 100) item.append(element("span", " · " + (event.duration_ms / 1000).toFixed(1) + " s", "count"));
-      timeline.append(item);
-    }
-    if (!timeline.childElementCount) timeline.append(element("li", "No steps were recorded for this turn."));
-    selectedTrace = result;
-    drawnGraph = buildGraph(result, "turn");
-    $("topology").replaceChildren(drawnGraph.svg);
-    slider.max = Math.max(0, result.steps.length - 1);
-    slider.value = slider.max;
-    renderStep();
-  } catch (error) {
-    if (traceVersion !== version) return;
-    $("trace-error").textContent = error.message;
-    $("trace-error").hidden = false;
+    const tab = await storeTab();
+    if (!tab || !cards.length) return;
+    const tiles = await inPage(tab.id, readTilesInPage);
+    const marks = tileMarks(tiles || [], cards);
+    if (!Object.keys(marks).length) return;
+    const labels = language === "fr" ? { best: "Meilleur choix", alt: "Alternative" } : { best: "Best pick", alt: "Alt" };
+    await inPage(tab.id, marksInPage, [marks, labels, null]);
+    marksTab = tab.id;
+    showMarksNote(true);
+  } catch {
+    // A page that cannot be marked stays as it is.
   }
 }
 
-slider.addEventListener("input", renderStep);
-$("trace-back").addEventListener("click", renderTurnList);
+async function clearMarks() {
+  const tabId = marksTab;
+  marksTab = null;
+  showMarksNote(false);
+  if (tabId !== null) await inPage(tabId, marksInPage, [null, null, null]).catch(() => {});
+}
+
+async function showOnPage(id) {
+  const tab = await storeTab();
+  const shown = tab ? await inPage(tab.id, marksInPage, [null, null, id]).catch(() => null) : null;
+  if (!shown?.found) toast("This product is not on the page you are viewing");
+}
+
+$("clear-marks").addEventListener("click", () => void clearMarks());
+chrome.tabs.onUpdated?.addListener((tabId, change) => {
+  // A reload or a new page clears the marks; the note follows.
+  if (tabId === marksTab && change.status === "loading") {
+    marksTab = null;
+    showMarksNote(false);
+  }
+});
+
 
 // ---- start ---------------------------------------------------------------------------
 
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && online && page === "cart" && Date.now() - lastCartRead > 60000) void readCart();
+  if (document.visibilityState === "visible" && online && cartOpen && Date.now() - lastCartRead > 60000) void readCart();
 });
 
 async function bootstrap() {
@@ -930,6 +912,8 @@ async function bootstrap() {
     return;
   }
   await flow.resume();
+  // The cart pill shows the count from the start when a store tab is open.
+  if (await storeTab()) void readCart();
 }
 
 void bootstrap();

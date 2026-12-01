@@ -107,14 +107,15 @@ class OllamaAgent:
         finally:
             connection.close()
 
-    def chat(self, messages: list[dict], tools: list[dict] | None) -> dict:
+    def chat(self, messages: list[dict], tools: list[dict] | None, limit: int | None = None) -> dict:
         """Return {"content", "tool_calls": [{"name", "arguments"}], "stopped"}.
 
         "stopped" is "length" when the model ran out of room before it finished.
+        limit caps this call's reply tokens (a short verdict); replies have no cap.
         """
         options = {"temperature": 0.2, "num_ctx": self.context}
-        if self.max_tokens:
-            options["num_predict"] = self.max_tokens
+        if limit or self.max_tokens:
+            options["num_predict"] = limit or self.max_tokens
         body = {
             "model": self.model,
             "stream": False,
@@ -247,7 +248,7 @@ class SplitAgent:
         self.last_seconds: float | None = None
         self.last_usage: dict = {}
 
-    def chat(self, messages: list[dict], tools: list[dict] | None) -> dict:
+    def chat(self, messages: list[dict], tools: list[dict] | None, limit: int | None = None) -> dict:
         names = {(tool.get("function") or {}).get("name") for tool in tools or ()}
         spent = 0.0
         if names - {"answer"}:
@@ -266,7 +267,7 @@ class SplitAgent:
                 self.last_seconds = spent
                 self.last_usage = self.picker.last_usage | {"model": self.picker.model}
                 return result
-        result = self.writer.chat(messages, tools)
+        result = self.writer.chat(messages, tools, limit) if limit else self.writer.chat(messages, tools)
         self.last_seconds = spent + (self.writer.last_seconds or 0.0)
         self.last_usage = self.writer.last_usage | {"model": self.writer.model}
         return result

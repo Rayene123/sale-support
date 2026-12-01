@@ -55,6 +55,8 @@ class Script:
     def __init__(self, *steps):
         self.steps = list(steps)
         self.seen = []
+        self.plans = []
+        self.critics = []
 
     def ready(self):
         return True
@@ -64,7 +66,16 @@ class Script:
 
     def chat(self, messages, tools):
         names = [t["function"]["name"] for t in tools or ()]
-        first = not any(m.get("role") == "assistant" for m in messages[2:])
+        if any(str(m.get("content", "")).startswith("(Critic step") for m in messages):
+            # Scripts that do not test the critic have it find nothing wrong.
+            self.critics.append(messages)
+            step = self.steps[0] if self.steps else None
+            if isinstance(step, list) and step and step[0][0] == "verdict":
+                self.steps.pop(0)
+                return {"content": "", "tool_calls": [{"name": "verdict", "arguments": dict(step[0][1])}]}
+            return {"content": "", "tool_calls": [{"name": "verdict", "arguments": {"ok": True}}]}
+        if any(str(m.get("content", "")).startswith("(Planner step") for m in messages):
+            return self._plan(messages)
         self.seen.append((messages, names))
         step = self.steps.pop(0)
         if isinstance(step, Exception):
@@ -74,15 +85,38 @@ class Script:
         if isinstance(step, str):
             return {"content": step, "tool_calls": []}
         calls = [{"name": n, "arguments": dict(a)} for n, a in step]
-        research = [c for c in calls if c["name"] != "answer"]
-        if first and research and not _is_plan(step):
-            # Scripts that do not test planning plan one part on their first call.
-            research[0]["arguments"].setdefault("plan", {"parts": [{"need": messages[-1]["content"]}]})
         return {"content": "", "tool_calls": calls}
 
-
-def _is_plan(step):
-    return isinstance(step, list) and any(name == "plan" or "plan" in args for name, args in step)
+    def _plan(self, messages):
+        """The planner's call: the plan the script's next step carries (a plan
+        call, or a plan argument on a research call), else one part for the
+        shopper's message. Planner calls are kept apart from `seen`."""
+        self.plans.append(messages)
+        step = self.steps[0] if self.steps else None
+        if isinstance(step, Exception):
+            self.steps.pop(0)
+            raise step
+        plan = None
+        if isinstance(step, list):
+            for index, (name, args) in enumerate(step):
+                if name == "plan":
+                    plan = dict(args)
+                    step.pop(index)
+                    break
+                if "plan" in args:
+                    args = dict(args)
+                    plan = args.pop("plan")
+                    step[index] = (name, args)
+                    break
+            if not step:
+                self.steps.pop(0)
+        if isinstance(plan, str):
+            plan = json.loads(plan)
+        if isinstance(plan, list):
+            plan = {"parts": plan}
+        if plan is None:
+            plan = {"parts": [{"need": messages[-2]["content"]}]}
+        return {"content": "", "tool_calls": [{"name": "plan", "arguments": plan}]}
 
 
 def call(name, **arguments):
@@ -419,38 +453,149 @@ def test_require_reads_every_page_and_returns_the_closest_with_what_they_miss():
     assert "No product matched" in result["note"]
 
 
-def test_the_plan_splits_parts_and_the_gate_sends_back_a_reply_that_drops_one():
+def test_a_search_for_a_planned_part_requires_that_parts_specs():
+    url = f"{BASE_URL}/recherche?s=pc+portable+gamer"
+    page2 = f"{BASE_URL}/recherche?s=pc+portable+gamer&page=2"
+    pages = {url: paged([GAMING[0][0], GAMING[1][0]], page2), page2: paged([GAMING[2][0]])}
+    plan = {"language": "en", "parts": [
+        {"need": "gaming laptop", "must": ["RTX 3050", "64 GB RAM"]},
+        {"need": "monitor", "must": ["144 Hz"]},
+    ]}
+    model = Script(
+        [call("search_products", query="pc portable gamer", part=1, plan=plan)],
+        [call("answer", message="No laptop has both an RTX 3050 and 64 GB.")],
+        [call("answer", message="No monitor was searched.")],
+        [call("answer", message="No laptop has both an RTX 3050 and 64 GB, and no monitor was searched.")],
+    )
+    with open_bridge(":memory:", agent=model) as bridge:
+        drive(bridge, start(bridge, "laptop rtx 3050 64gb and a monitor"), pages, [])
+    result = tool_results(model.seen[1][0])[-1]
+    assert result["require"] == ["rtx 3050", "64 go"] and result["require_from"] == "must of plan part 1"
+    assert result["matches"] == [] and result["pages_read"] == 2
+
+
+def test_a_search_without_a_part_keeps_its_own_terms():
+    from specialist_agent.assistant import Assistant
+
+    two = {"plan": {"parts": [{"need": "gaming laptop", "must": ["RTX 3050"]}, {"need": "monitor"}]}}
+    # Two parts and no part named: nothing is assumed.
+    assert Assistant._plan_part(two, {"query": "pc portable gamer"}) is None
+    assert Assistant._plan_part(two, {"query": "pc portable gamer", "part": 1}) == 1
+    one = {"plan": {"parts": [{"need": "gaming laptop", "must": ["RTX 3050"]}]}}
+    assert Assistant._plan_part(one, {"query": "pc portable gamer"}) == 1
+
+def test_a_reply_that_still_means_to_search_is_sent_back():
+    url = f"{BASE_URL}/recherche?s=pc+portable"
+
+    def second_try(messages):
+        assert "but the answer ends your turn" in messages[-1]["content"]
+        return [call("answer", message="The Lenovo IdeaPad Slim 5 is listed at 2 899 DT.")]
+
+    model = Script(
+        [call("search_products", query="pc portable")],
+        [call("answer", message="The Lenovo IdeaPad Slim 5 is listed at 2 899 DT. I'll search the bags separately now.")],
+        second_try,
+    )
+    with open_bridge(":memory:", agent=model) as bridge:
+        answer = drive(bridge, start(bridge, "a laptop"), {url: listing_page([c for c, _ in LAPTOPS], slider=False)}, [])
+    assert answer["reply"] == "The Lenovo IdeaPad Slim 5 is listed at 2 899 DT."
+
+
+def test_a_retried_search_never_requires_a_bare_number_from_a_model_name():
+    first = f"{BASE_URL}/recherche?s=chargeur+lesia+young+1"
+    plain = f"{BASE_URL}/recherche?s=chargeur+lesia+young"
+    shorter = f"{BASE_URL}/recherche?s=chargeur+lesia"
+    simplest = f"{BASE_URL}/recherche?s=chargeur"
+    chargers = listing_page([card(661, "Chargeur Secteur USB Type-C 20W", "29,000 DT")[0]], slider=False)
+    empty = '<main><div id="products"><p>Aucun produit</p></div></main>'
+    model = Script(
+        [call("search_products", query="chargeur lesia young 1", plan={"parts": [{"need": "charger", "goes_with": "phone"}]})],
+        [call("answer", message="The charger is listed at 29 DT.")],
+    )
+    with open_bridge(":memory:", agent=model) as bridge:
+        drive(bridge, start(bridge, "a charger"), {first: empty, plain: empty, shorter: empty, simplest: chargers}, [])
+    result = tool_results(model.seen[1][0])[-1]
+    assert "require" not in result and [r["id"] for r in result["results"]] == ["661"]
+
+
+def test_a_model_that_repeats_a_call_may_only_answer_after_the_second_repeat():
+    url = f"{BASE_URL}/recherche?s=pc+portable"
+    same = [call("search_products", query="pc portable")]
+    model = Script(same, same, same, [call("answer", message="The Lenovo IdeaPad Slim 5 is listed at 2 899 DT.")])
+    with open_bridge(":memory:", agent=model) as bridge:
+        answer = drive(bridge, start(bridge, "a laptop"), {url: listing_page([c for c, _ in LAPTOPS], slider=False)}, [])
+    assert model.seen[-1][1] == ["answer"] and "you repeated a call" in model.seen[-1][0][-1]["content"]
+    assert answer["reply"] == "The Lenovo IdeaPad Slim 5 is listed at 2 899 DT."
+
+
+def test_guesses_and_ruled_out_lines_are_recognised_however_phrased():
+    from specialist_agent.assistant import _GUESS, _PROMISE, _UNFIT
+
+    assert _GUESS.search("It uses Micro USB (based on its Android system and typical budget specs).")
+    assert _GUESS.search("Your phone likely doesn't use Type-C.")
+    assert not _GUESS.search("Based on the page you read, it has 16 GB.")
+    assert _UNFIT.search("The Lightning one won't work with your phone.")
+    assert _PROMISE.search("For a monitor, I need to search separately.")
+    assert not _PROMISE.search("Let me know which one you prefer.")
+
+
+def test_only_checkable_specs_of_a_plan_part_become_requirements():
+    from specialist_agent.assistant import checkable_specs
+
+    assert checkable_specs(["RTX 3050", "32 GB RAM", "144Hz", "i7"]) == ["rtx 3050", "32 go", "144 hz", "i 7"]
+    # Prices, bounds and words without a number are not listing specs.
+    assert checkable_specs(["max 3000 DT", "up to 3000", "No Frost", "compatible with Lesia Young 1", "USB-C"]) == []
+
+
+def test_each_part_is_searched_from_the_plan_and_one_reply_names_the_optimizers_picks():
     plain = f"{BASE_URL}/recherche?s=pc+portable+gamer"
     screens = f"{BASE_URL}/recherche?s=%C3%A9cran+gamer"
     pages = {plain: paged([GAMING[3][0]]), screens: paged([m for m, _ in MONITORS])}
-    plan = {"language": "en", "parts": [
-        {"need": "gaming laptop", "must": ["RTX 3050", "32 GB RAM"]},
-        {"need": "144 Hz monitor", "must": ["144 Hz or more"], "goes_with": "the laptop"},
+    plan = {"language": "en", "objectives": [
+        {"need": "gaming laptop", "kind": "find", "category": "pc portable gamer", "must": ["RTX 3050", "32 GB RAM"]},
+        {"need": "144 Hz monitor", "kind": "find", "category": "écran gamer", "must": ["144 Hz"], "goes_with": "the laptop"},
     ]}
 
     def second_try(messages):
         assert "part 1 (gaming laptop)" in messages[-1]["content"]
-        # Ids in the text are removed in code and never cost a rewrite.
-        assert "product ids" not in messages[-1]["content"]
-        return [call("answer", message="For the laptop, the Lenovo LOQ (3 199 DT) has an RTX 3050 and 32 GB. For the monitor, the MSI MAG 275F (439 DT) runs at 180 Hz.",
+        return [call("answer", message="The Lenovo LOQ (3 199 DT) has an RTX 3050 and 32 GB. For the monitor, the MSI MAG 275F (439 DT) runs at 180 Hz.",
                      picks=[{"part": 1, "product_ids": ["804"]}, {"part": 2, "product_ids": ["701", "702"]}])]
 
     model = Script(
-        [call("search_products", query="pc portable gamer", require=["RTX 3050", "32 Go"], plan=plan), call("search_products", query="écran gamer", require=["144 Hz|165 Hz|180 Hz"])],
+        [call("plan", **plan)],
         [call("answer", message="For the monitor, the MSI MAG 275F (ID 701) at 439 DT runs at 180 Hz.", picks=[{"part": 2, "product_ids": ["701"]}])],
         second_try,
     )
+    prefetched = []
     with open_bridge(":memory:", agent=model) as bridge:
-        answer = drive(bridge, start(bridge, "find me a gaming laptop with 32 GB and an RTX 3050, and a 144Hz monitor that goes with it"), pages, [])
-        trace = bridge.conversation.trace(answer["turn_id"])
-    assert "Plan saved. Part 1: gaming laptop (must: RTX 3050, 32 GB RAM); Part 2: 144 Hz monitor" in model.seen[1][0][4]["content"]
-    # Two model steps before the gate: the plan cost none of its own.
-    assert len(model.seen) == 3
-    assert trace["plan"]["parts"][1]["goes_with"] == "the laptop" and trace["build"]
-    assert answer["reply"].startswith("For the laptop, the Lenovo LOQ")
+        turn = start(bridge, "find me a gaming laptop with 32 GB and an RTX 3050, and a 144Hz monitor that goes with it")
+        reads = []
+        while turn.get("pending"):
+            case = bridge.coordinator.get(turn["case"]["case_id"])
+            prefetched.append(list(case.prefetch_urls))
+            while case.pending:
+                reads.append(case.pending.url)
+                case = observe(bridge.coordinator, case.pending, pages[case.pending.url])
+            turn = resume(bridge, turn, "case", case_id=case.case_id)
+        trace = bridge.conversation.trace(turn["turn_id"])
+        state = bridge.conversation.graph.get_state(bridge.conversation.config(turn["turn_id"])).values
+    # Both searches ran in code from the plan, the monitor's loaded ahead: no model step before the reply.
+    assert reads == [plain, screens] and screens in prefetched[0]
+    note = model.seen[0][0][-1]["content"]
+    assert "Part 1: gaming laptop (must: RTX 3050, 32 GB RAM): pick 804: PC Portable Gamer Lenovo LOQ" in note
+    assert "Part 2: 144 Hz monitor (must: 144 Hz) (goes with the laptop): pick 701" in note and "702: Écran ASUS ProArt PA278QV 27\" 75Hz, 1099 DT, lacks 144 hz" in note
+    # The answer check still sends back a reply that leaves a part out.
+    assert len(model.seen) == 2 and turn["reply"].startswith("The Lenovo LOQ (3 199 DT)")
+    assert {f["id"] for f in state["findings"]["o1"]["products"]} == {"804"}
+    assert {f["id"] for f in state["findings"]["o2"]["products"]} == {"701", "702"}
     # The ProArt was picked but the reply never names it, so it gets no card.
-    assert [c["url"] for c in answer["answer"]["cards"]] == [GAMING[3][1], MONITORS[0][1]]
-
+    assert [c["url"] for c in turn["answer"]["cards"]] == [GAMING[3][1], MONITORS[0][1]]
+    # Search events name their objective; the trace walks the two searches, and the writer wrote the reply.
+    objectives = {e.get("objective") for e in trace["timeline"] if e.get("agent") == "researcher"}
+    assert {"o1", "o2"} <= objectives
+    assert sum(1 for s in trace["steps"] if s["agent"] == "researcher" and s["nodes"] == ["finish"]) == 2
+    assert {e["name"] for e in trace["timeline"] if e.get("agent") == "writer"} >= {"model_answered", "answer_check_failed", "replied"}
+    assert trace["plan"]["parts"][1]["goes_with"] == "the laptop" and trace["build"]
 
 def test_a_reply_in_the_wrong_language_goes_back_once():
     url = f"{BASE_URL}/recherche?s=pc+portable"
@@ -547,36 +692,38 @@ def test_queued_product_pages_are_loaded_ahead_and_a_repeated_call_reads_nothing
     assert turn["reply"] == "The Lenovo IdeaPad Slim 5 at 2 899 DT."
 
 
-def test_the_plan_rides_with_the_first_tool_calls_at_no_extra_model_step():
+def test_the_planner_writes_the_plan_in_one_call_before_any_research():
     url = f"{BASE_URL}/recherche?s=pc+portable"
     model = Script(
-        [call("search_products", query="pc portable", plan={"language": "en", "parts": [{"need": "laptop"}]})],
+        [call("plan", language="en", objectives=[{"need": "laptop", "category": "pc portable", "nice": ["light"]}])],
+        [call("search_products", query="pc portable")],
         [call("answer", message="The Lenovo IdeaPad Slim 5 is listed at 2 899 DT.")],
     )
     reads = []
     with open_bridge(":memory:", agent=model) as bridge:
         answer = drive(bridge, start(bridge, "a laptop"), {url: listing_page([c for c, _ in LAPTOPS], slider=False)}, reads)
         trace = bridge.conversation.trace(answer["turn_id"])
-    assert len(model.seen) == 2 and reads == [url]
-    roles = [(m["role"], m.get("tool_name")) for m in model.seen[1][0][2:]]
-    assert roles == [("user", None), ("assistant", None), ("tool", "search_products")]
-    assert "Include plan in your first tool call" in model.seen[0][0][1]["content"]
-    # The model sees its plan where it wrote it, and the plan's summary on the result.
-    assert model.seen[1][0][-2]["tool_calls"][0]["function"]["arguments"]["plan"]["parts"] == [{"need": "laptop"}]
-    assert json.loads(model.seen[1][0][-1]["content"])["plan"].startswith("Plan saved. Part 1: laptop")
-    assert trace["plan"]["parts"] == [{"need": "laptop", "must": []}]
+    from specialist_agent.assistant import SYSTEM, TOOLS
+
+    # One planner call, with the research steps' own prompt and tools, then two research steps.
+    assert len(model.plans) == 1 and len(model.seen) == 2 and reads == [url]
+    planner = model.plans[0]
+    assert planner[0]["content"] == SYSTEM and planner[-1]["content"].startswith("(Planner step")
+    assert planner[:-1] == model.seen[0][0][: len(planner) - 1] and model.seen[0][1] == [t["function"]["name"] for t in TOOLS]
+    # The research steps see the plan as if they had written it, with its summary.
+    roles = [(m["role"], m.get("tool_name")) for m in model.seen[0][0][1:] if not m["content"].startswith("(Context")]
+    assert roles == [("user", None), ("assistant", None), ("tool", "plan")]
+    assert model.seen[0][0][-1]["content"].startswith("Plan saved. Part 1: laptop (nice: light)")
+    assert trace["plan"]["parts"] == [{"id": "o1", "need": "laptop", "must": [], "nice": ["light"], "category": "pc portable"}]
     assert answer["reply"] == "The Lenovo IdeaPad Slim 5 is listed at 2 899 DT."
 
 
-def test_the_plan_is_a_field_of_each_research_tool_and_not_a_tool_of_its_own():
+def test_plan_is_the_planners_own_tool_and_no_research_tool_carries_it():
     from specialist_agent.assistant import TOOLS
 
     fields = {t["function"]["name"]: t["function"]["parameters"]["properties"] for t in TOOLS}
-    assert "plan" not in fields
-    assert {name for name, props in fields.items() if "plan" in props} == {
-        "search_products", "open_category", "open_product", "read_cart", "add_to_cart", "remove_from_cart"
-    }
-    assert all("plan" not in t["function"]["parameters"]["required"] for t in TOOLS)
+    assert "plan" in fields and "objectives" in fields["plan"]
+    assert not any("plan" in props for name, props in fields.items())
 
 
 def test_a_plan_sent_as_text_or_a_bare_list_is_still_read():
@@ -591,14 +738,13 @@ def test_a_plan_sent_as_text_or_a_bare_list_is_still_read():
     assert shown[0]["arguments"]["plan"] == plan and "plan" not in shown[1]["arguments"]
 
 
-def test_a_skipped_plan_is_asked_for_once_with_the_next_tools():
+def test_a_planner_that_does_not_plan_leaves_the_researcher_the_message():
     url = f"{BASE_URL}/recherche?s=pc+portable"
 
     class NoPlan(Script):
-        def chat(self, messages, tools):
-            self.seen.append((messages, [t["function"]["name"] for t in tools or ()]))
-            step = self.steps.pop(0)
-            return {"content": "", "tool_calls": [{"name": n, "arguments": a} for n, a in step]}
+        def _plan(self, messages):
+            self.plans.append(messages)
+            return {"content": "I will look for laptops.", "tool_calls": []}
 
     model = NoPlan(
         [call("search_products", query="pc portable")],
@@ -606,9 +752,12 @@ def test_a_skipped_plan_is_asked_for_once_with_the_next_tools():
     )
     with open_bridge(":memory:", agent=model) as bridge:
         answer = drive(bridge, start(bridge, "a laptop"), {url: listing_page([c for c, _ in LAPTOPS], slider=False)}, [])
-        events = [e["name"] for e in bridge.conversation.trace(answer["turn_id"])["timeline"]]
-    assert "fill the plan field" in model.seen[1][0][-1]["content"]
-    assert "plan_skipped" in events and answer["reply"].startswith("The Lenovo")
+        trace = bridge.conversation.trace(answer["turn_id"])
+    events = [e["name"] for e in trace["timeline"]]
+    # No plan, no reminder: the research works from the message alone.
+    assert "plan_skipped" in events and trace["plan"] is None
+    assert [m["role"] for m in model.seen[0][0][1:] if not m["content"].startswith("(Context")] == ["user"]
+    assert answer["reply"].startswith("The Lenovo")
 
 
 # ---- Live-check fixes (build 193415c727 scorecard) ------------------------------
@@ -887,10 +1036,16 @@ def test_guessed_specs_go_back_once_and_cart_offers_are_removed():
 def test_a_part_is_answered_only_by_words_no_other_part_shares():
     from specialist_agent.assistant import Assistant
 
-    state = {"plan": {"parts": [{"need": "gaming laptop"}, {"need": "144Hz monitor for gaming laptop"}]}}
+    state = {"plan": {"parts": [{"need": "gaming laptop"}, {"need": "144Hz monitor for gaming laptop"}]}, "products": {
+        "817": {"title": "PC Portable Gamer Dell G15 i5 13è Gén 16Go RTX 3050"},
+        "701": {"title": "Écran Gamer MSI MAG 275F 27\" Full HD 180Hz"},
+    }}
     reply = "The closest gaming laptop is the Dell G15 at 3 199 DT."
     assert Assistant._missing_parts(state, reply, []) == ["part 2 (144Hz monitor for gaming laptop)"]
     assert Assistant._missing_parts(state, reply + " For the monitor, the MSI MAG 275F.", []) == []
+    assert Assistant._missing_parts(state, reply + "\nFor the monitor:\n- MSI MAG 275F at 439 DT", []) == []
+    # Naming a part without a product or a "none" does not answer it.
+    assert Assistant._missing_parts(state, reply + " For a monitor, I need to search separately.", []) == ["part 2 (144Hz monitor for gaming laptop)"]
 
 
 def test_an_accessory_reply_that_names_only_the_phone_shows_no_card():
@@ -982,7 +1137,7 @@ def _reply(*calls, content="", stopped="done"):
 
 def test_the_tool_model_picks_tools_and_the_main_model_writes_replies():
     from specialist_agent.agent_model import ModelUnavailable, SplitAgent
-    from specialist_agent.assistant import TOOLS
+    from specialist_agent.assistant import ANSWER_TOOL, TOOLS
 
     search = _reply(("search_products", {"query": "pc portable"}))
     answer = _reply(("answer", {"message": "The Lenovo at 2 899 DT."}))
@@ -997,7 +1152,7 @@ def test_the_tool_model_picks_tools_and_the_main_model_writes_replies():
     assert agent.chat([], TOOLS) is answer
     assert agent.chat([], TOOLS) is search and writer.calls == 3
     # A step that may only answer never asks the tool model.
-    assert agent.chat([], [TOOLS[-1]]) is answer and picker.calls == 4
+    assert agent.chat([], [ANSWER_TOOL]) is answer and picker.calls == 4
 
 
 def test_the_tool_model_is_off_unless_named():
@@ -1010,24 +1165,17 @@ def test_the_tool_model_is_off_unless_named():
 
 
 def test_the_first_plan_of_a_message_stands():
-    laptops = f"{BASE_URL}/recherche?s=pc+portable+gamer"
-    screens = f"{BASE_URL}/recherche?s=%C3%A9cran+gamer"
-    pages = {laptops: paged([GAMING[3][0]]), screens: paged([m for m, _ in MONITORS])}
-    two = {"language": "en", "parts": [{"need": "gaming laptop"}, {"need": "144 Hz monitor"}]}
+    url = f"{BASE_URL}/recherche?s=pc+portable"
     model = Script(
-        [call("search_products", query="pc portable gamer", plan=two)],
-        [call("search_products", query="écran gamer", plan={"parts": [{"need": "gaming laptop"}]})],
-        [call("answer", message="For the monitor, the MSI MAG 275F at 439 DT runs at 180 Hz.", picks=[{"part": 2, "product_ids": ["701"]}])],
-        [call("answer", message="For the laptop, the Lenovo LOQ at 3 199 DT. For the monitor, the MSI MAG 275F at 439 DT runs at 180 Hz.",
-              picks=[{"part": 1, "product_ids": ["804"]}, {"part": 2, "product_ids": ["701"]}])],
+        [call("plan", language="en", objectives=[{"need": "laptop"}])],
+        [call("search_products", query="pc portable", plan={"parts": [{"need": "something else"}, {"need": "a mouse"}]})],
+        [call("answer", message="The Lenovo IdeaPad Slim 5 is listed at 2 899 DT.")],
     )
     with open_bridge(":memory:", agent=model) as bridge:
-        answer = drive(bridge, start(bridge, "a gaming laptop and a 144Hz monitor"), pages, [])
+        answer = drive(bridge, start(bridge, "a laptop"), {url: listing_page([c for c, _ in LAPTOPS], slider=False)}, [])
         trace = bridge.conversation.trace(answer["turn_id"])
-    assert [p["need"] for p in trace["plan"]["parts"]] == ["gaming laptop", "144 Hz monitor"]
-    assert "part 1 (gaming laptop)" in model.seen[3][0][-1]["content"]
-    assert answer["reply"].startswith("For the laptop")
-
+    assert [p["need"] for p in trace["plan"]["parts"]] == ["laptop"]
+    assert answer["reply"].startswith("The Lenovo")
 
 def test_a_tool_call_ollama_cannot_parse_is_asked_for_once_more():
     from specialist_agent.agent_model import ModelUnavailable, OllamaAgent
@@ -1054,8 +1202,9 @@ def test_a_tool_call_ollama_cannot_parse_is_asked_for_once_more():
 def test_a_search_sent_with_only_its_plan_is_answered_and_the_searches_follow():
     url = f"{BASE_URL}/recherche?s=pc+portable"
     model = Script(
-        [call("search_products", plan={"language": "en", "parts": [{"need": "laptop"}]})],
-        [call("search_products", query="pc portable", plan={"parts": [{"need": "other"}]})],
+        [call("plan", language="en", parts=[{"need": "laptop"}])],
+        [call("plan", parts=[{"need": "other"}])],
+        [call("search_products", query="pc portable")],
         [call("answer", message="The Lenovo IdeaPad Slim 5 is listed at 2 899 DT.")],
     )
     reads = []
@@ -1063,9 +1212,9 @@ def test_a_search_sent_with_only_its_plan_is_answered_and_the_searches_follow():
         answer = drive(bridge, start(bridge, "a laptop"), {url: listing_page([c for c, _ in LAPTOPS], slider=False)}, reads)
         trace = bridge.conversation.trace(answer["turn_id"])
         events = [e["name"] for e in trace["timeline"]]
-    # No refused search: the plan is answered and the model is asked for the searches.
+    # A research step that plans again is told the planner's plan stands, and asked for the searches.
     assert "tool_refused" not in events and "plan_only_step" in events and reads == [url]
-    assert "Now call the research tools" in model.seen[1][0][-1]["content"]
+    assert "Your plan is already saved. Now call the research tools" in model.seen[1][0][-1]["content"]
     assert [p["need"] for p in trace["plan"]["parts"]] == ["laptop"]
     assert answer["reply"].startswith("The Lenovo")
 
@@ -1078,3 +1227,150 @@ def test_cart_offers_are_removed_but_reports_of_a_cart_change_stay():
     report = "I added the MSI to your cart. I could not add the Dell to your cart: it is out of stock."
     assert _without_cart_offers(report) == report
     assert Assistant._strip_ids("I added the MSI (product id: 818) to your cart.", ["818"]) == "I added the MSI to your cart."
+
+
+def test_the_trace_records_tool_arguments_times_and_what_each_checkpoint_changed():
+    url = f"{BASE_URL}/recherche?s=pc+portable"
+    model = Script(
+        [call("search_products", query="pc portable", require=["16 Go"], plan={"language": "en", "parts": [{"need": "laptop"}]})],
+        [call("answer", message="The Lenovo IdeaPad Slim 5 is listed at 2 899 DT.")],
+    )
+    with open_bridge(":memory:", agent=model) as bridge:
+        answer = drive(bridge, start(bridge, "a laptop"), {url: listing_page([c for c, _ in LAPTOPS], slider=False)}, [])
+        trace = bridge.conversation.trace(answer["turn_id"])
+    events = {e["name"]: e for e in trace["timeline"]}
+    assert events["model_chose"]["detail"]["calls"] == [{"name": "search_products", "arguments": {"query": "pc portable", "require": ["16 Go"]}}]
+    assert events["tool"]["detail"]["call"]["arguments"]["query"] == "pc portable"
+    assert events["model_planned"]["detail"]["plan"]["parts"] == [{"id": "o1", "need": "laptop", "must": []}]
+    assert events["model_planned"]["agent"] == "planner"
+    assert all("at" in e for e in trace["timeline"])
+    changes = [note for step in trace["steps"] for note in step["changes"]]
+    assert any(note.startswith("plan saved: laptop") for note in changes)
+    assert any(note.startswith("3 products seen") for note in changes)
+    assert trace["steps"][-1]["event_count"] == len(trace["timeline"])
+
+
+def test_picks_cover_a_part_only_when_the_reply_names_them():
+    from specialist_agent.assistant import Assistant
+
+    state = {"plan": {"parts": [{"need": "gaming laptop"}, {"need": "monitor"}]}, "products": {
+        "817": {"title": "PC Portable Gamer Dell G15 i5 13è Gén 16Go RTX 3050"},
+        "701": {"title": "Écran Gamer MSI MAG 275F 27\" Full HD 180Hz"},
+    }}
+    picks = [{"part": 1, "product_ids": ["817"]}, {"part": 2, "product_ids": ["701"]}]
+    reply = "No gaming laptop with exactly 32 GB and an RTX 3050 is available."
+    assert Assistant._missing_parts(state, reply, picks) == ["part 2 (monitor)"]
+    assert Assistant._missing_parts(state, reply + " For the monitor, the MSI MAG 275F at 439 DT.", picks) == []
+
+
+def test_a_bundle_total_of_read_prices_is_supported_and_product_ids_are_stripped():
+    from specialist_agent.assistant import Assistant
+
+    products = {"1701": {"title": "SSD", "price": "389 DT"}, "1802": {"title": "RAM", "listed_price": "449 DT"}, "1702": {"title": "SSD 2", "price": "129 DT"}}
+    state = {"amounts": [389_000, 449_000, 129_000, 999_000], "products": products, "turn_seen": ["1701", "1802", "1702"],
+             "request": {"message": "an SSD and RAM"}, "memory": []}
+    assistant = Assistant(None, None, None)
+    # True sums of two or three prices read in this message are supported, within rounding.
+    assert assistant._unsupported("Together they cost 838 DT.", state) == []
+    assert assistant._unsupported("All three cost 967 DT.", state) == []
+    assert assistant._unsupported("Together about 838,500 DT.", state) == []
+    # A made-up total, or a sum with a price not read in this message, is not.
+    assert assistant._unsupported("Together they cost 900 DT.", state) == ["900 DT"]
+    assert assistant._unsupported("Together they cost 1 388 DT.", state) == ["1 388 DT"]
+    assert assistant._unsupported("Together they cost 838 DT.", state | {"turn_seen": ["1701"]}) == ["838 DT"]
+    text = Assistant._strip_ids("I recommend product 1701 (Samsung 970 EVO Plus) for 389 DT.", ["1701"])
+    assert text == "I recommend Samsung 970 EVO Plus for 389 DT."
+    # An id opening a bracket before the price is an id, not a price with a decimal comma.
+    reply = "Alternatives include the JBL Tune 520BT (1702, 129 DT)."
+    assert Assistant._shown_ids(state, reply) == ["1702"]
+    assert Assistant._strip_ids(reply, ["1702"]) == "Alternatives include the JBL Tune 520BT (129 DT)."
+
+
+def test_an_empty_search_opens_the_category_closest_to_its_words():
+    class Store(dict):
+        def __missing__(self, url):
+            # Every search is empty; the store's menu lists two categories.
+            if "/recherche" not in url:
+                return listing_page([], slider=False)
+            menu = "".join(f'<a href="{BASE_URL}{path}">{label}</a>' for path, label in [("/800-chaise-bureau", "Chaise de Bureau"), ("/801-bureau", "Bureau")])
+            return f'<main><div id="products"><p>Aucun produit</p></div></main><nav data-specialist-categories>{menu}</nav>'
+
+    model = Script(
+        [call("search_products", query="meuble de bureau")],
+        [call("answer", message="No desk was found.")],
+    )
+    reads = []
+    with open_bridge(":memory:", agent=model) as bridge:
+        drive(bridge, start(bridge, "a desk"), Store(), reads)
+    # Both names share "bureau"; the one with no other word wins.
+    assert reads[-1] == f"{BASE_URL}/801-bureau"
+    # The part's need decides between them too: a chair searched as "siège de bureau".
+    model = Script(
+        [call("search_products", query="siège de bureau", part=1, plan={"language": "fr", "parts": [{"need": "chaise ergonomique"}]})],
+        [call("answer", message="Aucune chaise trouvée.")],
+    )
+    reads = []
+    with open_bridge(":memory:", agent=model) as bridge:
+        drive(bridge, start(bridge, "une chaise ergonomique"), Store(), reads)
+    assert reads[-1] == f"{BASE_URL}/800-chaise-bureau"
+
+
+def test_the_plans_part_labels_never_reach_the_shopper():
+    from specialist_agent.assistant import _INTERNAL_LABEL, without_labels
+
+    reply = "For Part 1: The XIAOMI CW300 Smart is 279 DT. For Part 2: the MSI Cyborg 15 A13U is 4 859 DT."
+    assert without_labels(reply) == "The XIAOMI CW300 Smart is 279 DT. The MSI Cyborg 15 A13U is 4 859 DT."
+    assert without_labels("Pour la partie 1 : la caméra est à 279 DT.\nPartie 2, le PC (part 2) est à 4 859 DT.") == (
+        "La caméra est à 279 DT.\nLe PC est à 4 859 DT."
+    )
+    # A label left inside a sentence, or an agent's name, is sent back; product words are not.
+    assert _INTERNAL_LABEL.search("the laptop, as in part 2, is cheaper")
+    assert _INTERNAL_LABEL.search("The researcher found no keyboard.")
+    assert not _INTERNAL_LABEL.search("The Seagate One Touch 2 To and a PlayStation 5 Slim, 2 299 DT.")
+
+
+def test_a_written_reply_with_part_labels_is_cleaned_in_code_and_one_left_inside_is_sent_back():
+    model = Script(
+        [call("search_products", query="pc portable")],
+        [call("answer", message="For Part 1: The Lenovo IdeaPad Slim 5 is 2 899 DT, the best of part 1 here.")],
+        [call("answer", message="For Part 1: The Lenovo IdeaPad Slim 5 is 2 899 DT.")],
+    )
+    with open_bridge(":memory:", agent=model) as bridge:
+        turn = drive(bridge, start(bridge, "a laptop"), {f"{BASE_URL}/recherche?s=pc+portable": listing_page([c for c, _ in LAPTOPS], slider=False)}, [])
+    assert turn["reply"] == "The Lenovo IdeaPad Slim 5 is 2 899 DT."
+    assert "the shopper never saw the plan" in model.seen[2][0][-1]["content"]
+
+
+def test_a_name_several_variants_share_names_the_variant_the_reply_describes():
+    from specialist_agent.assistant import Assistant
+
+    products = {
+        "1": {"title": "Pc Portable Gamer MSI Cyborg 15 A13U / i7-13620H / RTX 3050 4G / 16 Go DDR5 / 512 Go SSD / Noir"},
+        "2": {"title": "Pc Portable Gamer MSI Cyborg 15 A13U / i7-13620H / RTX 3050 4G / 32 Go DDR5 / 512 Go SSD / Noir"},
+        "3": {"title": "Pc Portable Gamer MSI Cyborg 15 A13U / i5-13420H / RTX 2050 4G / 16 Go DDR5 / 512 Go SSD / Noir"},
+        "4": {"title": "Pc Portable Gamer MSI Thin 15 B13UC / i7-13620H / RTX 3050 4G / 32 Go DDR5 / 512 Go SSD / Gris"},
+        "5": {"title": "Caméra de surveillance Externe XIAOMI CW300 Smart"},
+    }
+    state = {"products": products}
+    reply = "The MSI Cyborg 15 A13U gaming laptop with RTX 3050 and 32 GB RAM costs 4 859 DT."
+    assert Assistant._mentioned_ids(state, reply, limit=12) == ["2"]
+    # With nothing else to tell them apart, the team's pick is the one named; without it, none is.
+    bare = "The MSI Cyborg 15 A13U costs 4 859 DT."
+    assert Assistant._mentioned_ids(state | {"picks": [{"part": 1, "product_ids": ["3", "1"]}]}, bare, limit=12) == ["3"]
+    assert Assistant._mentioned_ids(state, bare, limit=12) == []
+    # Brand and kind words alone ("MSI gaming laptop") still name nothing.
+    assert Assistant._mentioned_ids(state, "An MSI gaming laptop with RTX 3050.", limit=12) == []
+
+
+def test_each_pick_the_team_settled_on_gets_its_card():
+    from specialist_agent.assistant import Assistant
+
+    products = {"901": {"title": "PC Portable Lenovo IdeaPad Slim 5 i7 16Go", "url": f"{BASE_URL}/pc/901-a.html", "listed_price": "2 899 DT"},
+                "66002": {"title": "Souris sans fil Logitech M185", "url": f"{BASE_URL}/souris/66002-s.html", "listed_price": "39 DT"}}
+    state = {"products": products, "turn_seen": ["901", "66002"], "request": {"message": "a laptop and a mouse"},
+             "plan": {"parts": [{"need": "laptop"}, {"need": "mouse"}]}}
+    final = {"message": "The Lenovo IdeaPad Slim 5 is 2 899 DT, and a wireless Logitech mouse is 39 DT.", "picks": []}
+    assistant = Assistant(None, None, None)
+    assert assistant._card_ids(state, final) == ["901"]
+    # The writer's state carries each part's pick: a pick the wording missed still gets its card.
+    assert assistant._card_ids(state | {"required_cards": [["901"], ["66002"]]}, final) == ["901", "66002"]
