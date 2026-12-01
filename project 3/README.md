@@ -186,6 +186,21 @@ project 3/
 └── tests/                    pytest suites and Node tests
 ```
 
+## Team
+
+Each person owns a work package, its focused checks, and a segment of the shared demo.
+
+| Person | Responsibility | Role brief |
+| --- | --- | --- |
+| 1 | Planner and workflow orchestration | [Person 1 brief](docs/team/person-1.md) |
+| 2 | Researcher and Tunisianet integration | [Person 2 brief](docs/team/person-2.md) |
+| 3 | Optimizer, Writer, and Critic | [Person 3 brief](docs/team/person-3.md) |
+| 4 | Chrome experience and observability | [Person 4 brief](docs/team/person-4.md) |
+
+For the shared demo, use one multi-item shopping request with a single total budget. Follow the plan, the evidence for each objective, the checked recommendation, and the same turn in the Control room.
+
+The [November 16 team brief](docs/monday-2026-11-16/README.md) documents the earlier MYTEK and sandbox design. The previous implementation is on the local branch `project3-before-rewrite` at `5087c3c`, with its handoffs and release guide.
+
 ## Single-agent version
 
 The earlier single-agent Specialist (0.9.1, one LangGraph loop) is kept under a tag:

@@ -1,5 +1,7 @@
 # The Specialist — AI IT Purchasing Assistant
 
+> Historical brief for the November 16 design. See the [current team assignments](../../README.md#team-briefs) for the multi-agent Tunisianet implementation.
+
 CS496 AI Engineering — Fall 2026
 
 The professor supplied the title **The Specialist**. The scope below is the
