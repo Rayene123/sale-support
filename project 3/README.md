@@ -275,13 +275,15 @@ Run `python -m pip install -r requirements-dev.txt`, `python -m pytest -q`, and
 
 ## Team briefs
 
-Start with the four role briefs and the shared requirements and contracts in the [November 16 team brief](docs/monday-2026-11-16/README.md).
+Each person owns a work package, its focused checks, and a segment of the shared demo.
 
 | Person | Responsibility | Role brief |
 | --- | --- | --- |
-| 1 | Coordinator, case state, approval, and recovery | [Agent loop and safety](docs/monday-2026-11-16/docs/person-1-agent-loop-and-safety.md) |
-| 2 | Product research, tool contracts, and sandbox | [Product tools and sandbox](docs/monday-2026-11-16/docs/person-2-tools-and-sandbox.md) |
-| 3 | Verification, evaluation, and threat model | [Verification and evaluation](docs/monday-2026-11-16/docs/person-3-evaluation-and-threat-model.md) |
-| 4 | Integration, observability, and delivery | [Observability and release](docs/monday-2026-11-16/docs/person-4-observability-cli-and-release.md) |
+| 1 | Planner and workflow orchestration | [Person 1 brief](docs/team/person-1.md) |
+| 2 | Researcher and Tunisianet integration | [Person 2 brief](docs/team/person-2.md) |
+| 3 | Optimizer, Writer, and Critic | [Person 3 brief](docs/team/person-3.md) |
+| 4 | Chrome experience and observability | [Person 4 brief](docs/team/person-4.md) |
 
-The previous implementation is on the local branch `project3-before-rewrite` at `5087c3c`, with its handoffs and release guide.
+For the shared demo, use one multi-item shopping request with a single total budget. Follow the plan, the evidence for each objective, the checked recommendation, and the same turn in the Control room.
+
+The [November 16 team brief](docs/monday-2026-11-16/README.md) documents the earlier MYTEK and sandbox design. The previous implementation is on the local branch `project3-before-rewrite` at `5087c3c`, with its handoffs and release guide.
