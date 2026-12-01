@@ -1,287 +1,198 @@
-# Project 3 — The Specialist rewrite
+# The Specialist
 
-The Specialist is a Chrome side-panel assistant for the Tunisianet catalog. A single
-LangGraph workflow coordinates product searches, verified answers, cart reads, and
-checkout review. The local language model interprets requests and chooses how to present
-verified answers. The native host starts from Chrome.
+**A team of local AI agents that shops Tunisianet for you, from a Chrome side panel.**
 
-## Run on Windows
+![Version](https://img.shields.io/badge/version-0.14.1-4f46e5)
+![Platform](https://img.shields.io/badge/platform-Windows-0078d4)
+![Python](https://img.shields.io/badge/python-3.10%2B-3776ab)
+![LangGraph](https://img.shields.io/badge/LangGraph-1.x-1c3c3c)
+![Model](https://img.shields.io/badge/model-qwen3.5%3A9b%20via%20Ollama-555)
 
-1. Open PowerShell in this directory and run:
-   `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\Install-Specialist.ps1`
-2. Open `chrome://extensions`, enable Developer mode, and load or reload the
-   [chrome-extension](chrome-extension/) folder.
-3. Open The Specialist and select **Connect**. Try “Find me a laptop under two thousand
-   dinars” and open **View trace** to follow the catalog checks.
+## What it does
 
-The default local model is `qwen3.5:9b`. Start Ollama to use it. Pass
-`-ResponseModel <installed-model>` to the installer to select another local model.
-Built-in request parsing handles supported shopping phrases when Ollama is unavailable.
+Ask in English, French or Tunisian Darija for what you want: *"a security camera under
+300 DT and a gaming laptop with 32 GB of RAM and an RTX 3050 under 6000 DT"*. The Specialist
+splits the request into parts, searches the real Tunisianet catalog for each one through
+your own browser, weighs every product it found against your must-haves and budget, and
+answers in a few lines with a linked card (photo, price, stock) for each pick. Every price
+in a reply was read on a store page in this conversation. When nothing fits, it says so
+and names the closest product with what it lacks. It can read and change your cart, and
+**Buy it for me** fills Tunisianet's checkout and stops before **Place order**.
 
-## How the assistant works (0.14.1-phase5)
+Everything runs on your machine: a local model in Ollama, a LangGraph backend started by
+Chrome, and the extension that reads the store's pages.
 
-**The agent team.** Every model turn enters a parent LangGraph graph in
-`specialist_agent/team.py`: planner → dispatch → researcher → optimizer → writer → critic.
-Its state (`TeamState`) carries the request, locale, history, objectives, path, findings,
-bundle, pareto, verdicts, fixes left, reply and picks next to the researcher's own state.
-Each of the five agents is a node of its own. The researcher is the loop described below, run as a subgraph, so
-its page reads still pause the turn and its checkpoints sit under the team's thread in the
-same SQLite saver (the technical view steps through every research run). Every trace event
-names the agent that wrote it (`agent`), and the trace also carries the team's own graph and
-the findings (`team`).
+## How it works
 
-**The optimizer** (`specialist_agent/optimizer.py`, code, no model call) weighs every product
-each part's research found: what it misses of the part's must-haves, the shortfall on a missed
-number (16 GB is nearer a 32 GB ask than 8 GB; a missed model number such as an RTX 3050 counts
-in full, so a laptop that keeps the asked-for card comes before one that swaps it), then the
-part's budget. It combines the best few per part exactly, keeps the set within the total budget
-and records each part's Pareto set (price against must-haves met) for the technical view.
+```mermaid
+flowchart LR
+    S([Shopper message]) --> P["Planner<br/><i>model</i>"]
+    P -->|one part per product| D{{dispatch}}
+    subgraph R ["Researcher, one run per part"]
+        direction TB
+        T["think<br/><i>model</i>"] --> A["act<br/><i>tools</i>"]
+        A --> C["collect<br/><i>page read</i>"]
+        C --> T
+    end
+    D --> R
+    R -->|findings| D
+    D --> O["Optimizer<br/><i>code</i>"]
+    O -->|picks, Pareto set| W["Writer<br/><i>model</i>"]
+    W --> K["Critic<br/><i>model flags, code confirms</i>"]
+    K -->|one rewrite| W
+    K --> Y([Reply with cards])
+    C -. reads pages .-> B[("Tunisianet in Chrome<br/>search, product, cart, checkout")]
+```
 
-**The critic** (`specialist_agent/critic.py`) checks the reply before it is sent. In code: each
-part names a product that meets every must-have and budget, or one of the closest when none
-does (and the picks fit in the total budget when a set does); every measured spec the reply
-states beside a product is on that product's pages. Then at most one model call per turn, only
-where code cannot settle it (several parts, a part that goes with another product or the cart,
-a spec or word the code could not find on the product's own pages): is every claim about a
-product in that product's own evidence, and does each pick suit the request? Problems go back
-to the writer once as a critic note, and it rewrites from the same conversation (a turn
-whose reply a research run wrote goes back to the researcher instead); the fixed reply is accepted. `python -m
-specialist_agent.critic_check` feeds the critic 15 deliberately wrong drafts and 5 right ones.
-**The writer** (`specialist_agent/writer.py`) is the model call that writes the reply, now a
-node of its own and no extra call: it sees each part's pick as the optimizer ranked it (what
-it lacks, the alternatives, the set's total) and writes one short reply (about 70 words) under
-the answer check (every part answered, prices read or exact sums of read prices, the
-shopper's language, no ids). Cards, links and photos come from the assistant's finish step.
-When the model asks for pages instead of writing, a research run writes the reply. The reply
-never shows the plan's structure: a part label leading a sentence ("For Part 1:") is removed in
-code, and one left inside a sentence, or an agent's name, sends the draft back. Each pick the
-optimizer settled on gets its card (link and photo); a name several variants share ("MSI Cyborg 15
-A13U" in each RAM size) names the variant whose other words the reply says, else the team's pick.
+The team is a LangGraph graph (`specialist_agent/team.py`) with a SQLite checkpoint saver.
+Each research run is the researcher subgraph (`think → act → collect`), so a page read
+pauses the turn until the browser returns it, and every step is saved for time travel.
+While the model works on one part, the browser already loads the next part's first search.
+The cart and checkout are tools the researcher calls only when the shopper asks.
 
-**The technical view** draws a team turn agent by agent: the flow graph has the planner, one
-researcher box per objective, the optimizer, the writer and the critic (dispatch and collect
-as routing dots), with how often each move was taken; the timeline has one lane per agent; the
-scrubber walks every saved checkpoint, a research run's own steps (think, act, …) shown inside
-its objective's box. The inspector shows the selected step and what its agent took in and gave
-out, and for the optimizer a Pareto chart per part: price against must-haves missed, the front
-and the pick. Older single-loop turns keep the loop view.
-
-**One research run per part.** A request with one objective (or none) takes the fast path:
-one research run on the whole message. With several objectives, dispatch runs the researcher
-once per objective, with only that objective in its prompt (its need, must-haves, budget, what
-it goes with, the cart read when it depends on the cart) and a fresh loop: its own messages,
-steps, answer check and products seen. Each part ends with a short note, and `collect` keeps
-that part's findings apart (`findings[o1]`: products with read prices, stock and whether the
-page was read, near misses with what they lack, the picks, the steps). While the model works
-on a part, the browser loads the next part's first search, and the extension keeps that page
-for its read (once, within a minute). The writer then writes the one reply from every
-part's findings. Research events of a part name their objective (`objective`), and Stop
-ends the whole turn, not only the part.
-**The planner** (`specialist_agent/planner.py`) is one model call before any research. It
-uses the research steps' own system prompt and tool list, so Ollama's cached prompt prefix
-serves both, and answers through the `plan` tool: objectives, one per product to find or
-question to answer, each with need, category (French catalog words, or a store category the
-chat has already listed), budget, must-haves, nice-to-haves and the product it goes with.
-Code then picks the path: one objective is the fast path, several the full path. A budget is kept only when the shopper wrote
-it (the model's "699" for "under 700" is read as 700), or as a share that fits a total the
-shopper gave. Each objective also has a kind (find, cart or other): every find objective with a category
-starts with a search built in code from the plan (its category words, its budget as the price
-limit with the closest prices first, its part number so its must specs are checked), so the
-research model's first call already sees results. A model that answers the planner with
-research calls instead (a cart read) is
-asked once more for the plan, and its calls run as the first research step, at no model
-step of their own. A planner question with no objective is the reply, with nothing
-searched; a plan with no objective and no question has the researcher ask the shopper in one
-answer step. An objective can depend on the cart (`from_cart`): the cart is read first, then
-its search runs, so a cart read never replaces the product it is for. Measured specs written
-only in an objective's need ("144 Hz monitor") join its must-haves. Two products folded
-into one objective are asked about once, with only the plan tool: when the planner counts
-more products to buy than it gave find objectives, or when the shopper wants something along
-with an item ("with its …", "avec son …", "m3ah …") that no objective of its own names. A
-failed answer keeps the first plan.
-
-Each shopper message's research runs as a LangGraph loop in `specialist_agent/assistant.py`. The local
-model (Ollama, `qwen3.5:9b` by default, or `SPECIALIST_MODEL`) decides every step by calling
-tools, and each tool reads a real Tunisianet page through the extension. The loop has four
-roles, each with its own trace entries:
-
-- **Plan.** The planner's plan reaches the loop as if the loop had written it: a `plan` call
-  and its "Plan saved" summary follow the shopper's message. The research tools have no plan
-  field; a research step that plans again is told the plan stands. The latest message is
-  planned on its own; earlier turns are context only.
-- **Search.** `search_products(query, require, max_price_tnd, min_price_tnd, sort, page)`,
-  `open_category(category, ...)`, `open_product(product)` and `read_cart()`. Search mechanics
-  run in code with no model call: an empty search is retried with simpler words ("rtx3050"
-  to "rtx 3050", then without the specs, then shorter), then with the closest store category,
-  and the dropped specs become filters. `require` reads every result page and keeps only
-  products whose title or summary has every term, so sort order and page 1 no longer hide
-  products. A number in a term is a minimum ("144 Hz" is met by 165 Hz, "32 Go" by 64 Go)
-  unless it says "exactly"; a number many times larger in the same unit is another spec
-  (512 Go of storage does not meet "32 Go"). When nothing matches, the closest products
-  come back with what each misses. With a price range the site did not apply, result pages
-  are read until in-budget products show up. Alternatives written in a query ("18W|20W")
-  become a filter, and an accessory search first reads the cart product it is for. A search
-  names the plan part it is for (`part`, or the plan's only part); without its own `require`,
-  that part's checkable must specs (a number with its unit, a model number such as "RTX 3050")
-  are required, so a part's hard specs are checked even when the model leaves them out.
-- **Check.** Each kept product is labelled as a match or with the terms it misses; the model
-  opens the best candidates for their full specs.
-- **Write.** `answer(message, picks, open_cart)` with picks per part. An answer gate sends the
-  reply back once when a planned part is missing, a price was not on a page read, the reply
-  guesses a spec, it reports a cart change no cart tool made, it still announces research ("I'll search the monitor separately"), or the
-  language is wrong. A part counts as answered only in a sentence that names a product or says
-  none fits; merely naming the part ("for a monitor, I need to search") does not. A model that
-  repeats a call whose result it already has is, after the second repeat, offered only `answer`.
-  Product ids in the text are removed in code, without a rewrite, and an
-  unread price still turns the reply into a plain summary. A reply cut off by the model is
-  rewritten, never sent half written. Cards show only products the reply names: two words
-  no other product title has, or two title words in a row with one of them unique ("Dell
-  G15", "Lenovo LOQ"); shared words such as "MSI", "i5" or "Lightning" name nothing. Cards
-  are never stale and never the phone or product an accessory is for.
-- **Cart.** `read_cart()`, and `add_to_cart(products, quantity)` / `remove_from_cart(products)`
-  only when the shopper asks ("add the one you suggested": the last answer's products are in
-  the context). The extension makes the change in a Tunisianet tab the way the store's own
-  buttons do (the product page's add-to-cart form, the cart page's remove link), reports each
-  product as done or why not (for example out of stock), and reads the cart again; the reply
-  names what changed and the new total. Offers to add or to check out that nobody asked for
-  are removed from replies.
-
-For speed, the system prompt and the tool list are the same on every model call, so Ollama
-reuses their cached prefix across messages. What changes per message (earlier chat, products
-seen, the cart, the language to answer in) is a separate context message after the system
-prompt, fixed when the turn starts. Replies are kept to about 90 plain words, because writing is the slow part: each model
-step in the trace shows how many tokens it read and wrote and how long each took.
-
-Guards stay in code: the model opens only products and categories the site showed it, and
-an identical tool call twice in one message reads nothing new. There is no page budget and
-no output cap; a 40-step guard only stops a model that loops. Product pages queued in the
-same step are loaded by the browser in parallel. The earlier rule pipeline
-(`conversation.py`) answers only when Ollama is not running; the panel shows
-"Connected · AI" or "Connected · basic", and the button's tooltip gives the model status and
-the backend build, which every trace also records.
-
-To replay shopper messages without a browser: `python -m specialist_agent.agent_check`
-(`--repeat 2` to run twice; `--only` takes scenario ids or tags, for example `--only core`,
-`--only darija bundle` or `--only n8`, and brings the earlier turns a follow-up needs). It runs
-32 messages against sample pages built like Tunisianet's (strict search, 6 results a page, a
-phone page without its port, a cart with delivery, 27 departments from laptops to coffee
-machines, routers and office chairs). The 7 `core` turns are the judged runs; the 25
-`broad` ones spread over categories, English, French and Tunisian Darija in Latin letters,
-single asks, bundles under one total budget, vague asks, asks that need a question back,
-typos, follow-ups and cart reads, adds and removes. Each turn is scored on general checks:
-answered by the model, no cut-off, prices read, no ids, right language, planned, a fitting
-product named for every part (or none-fits said, with the closest named), the first pick per
-part within its budget and the picks within the total, no guessed specs, under 60 s. The last
-lines give the score per tag, the failed checks with their turns, and p50/p95 seconds.
-`python -m specialist_agent.plan_check` scores the planner alone on 30 other requests
-(objective count, budget, must-haves, a question when needed).
-Settings: `SPECIALIST_MODEL_TIMEOUT` (seconds per model step, default 300),
-`SPECIALIST_MODEL_CONTEXT` (default 16384 tokens, which still runs 100% on an 8 GB GPU; set
-8192 on a smaller one, old tool results are shortened when the window fills), `SPECIALIST_MODEL_MAX_TOKENS` (no cap by
-default) and `SPECIALIST_KEEP_ALIVE` (default `-1m`: the model stays loaded).
-`SPECIALIST_TOOL_MODEL` (off by default) names a smaller model for steps that only pick a
-tool; the main model still writes every reply. On an 8 GB GPU the two models do not fit
-together (`qwen3.5:9b` 6.0 GB + `qwen3.5:4b` 3.6 GB), Ollama swaps them on almost every
-step, and turns were slower (65 s against 41 s), so it stays off. When Ollama cannot parse
-a tool call the model wrote, the step is asked once more.
-
-## The panel
-
-The side panel is one conversation stream, like a chat app: the reply is plain text on the page, the shopper's message a subtle bubble, and there are no tabs or boxes. The header has the status dot, a live cart pill ("3 · 5 420 DT") that opens a small cart popover with **Buy it for me**, a new-chat button and the **Control room** button. `turn-flow.js` runs one chat turn at a
-time: the message shows at once, Send is replaced by Stop, and the turn pauses whenever the
-backend needs a page read. Stop cancels the whole turn on the backend
-(`POST /v1/turns/<id>/cancel`); after the panel reopens, a turn is resumed only if
-`GET /v1/turns/<id>` says it is still running. A new message never carries a case id, the
-Trace tab lists turns only, and the cart is read when its tab opens, when the store
-announces a change, after a turn that may have changed it and on Refresh, never on a timer. A chat idle for two hours stays readable but the next message
-starts fresh. While a turn runs, its steps appear in plain words from the turn's events and
-fold into "Worked for 24 s, 7 steps" when it ends. `chat-format.js` renders bold, lists, line
-breaks and store links by building DOM nodes (never `innerHTML`); product cards show the
-store photo, price and stock, with the page evidence under one "Sources (n)" line.
-Every product name in a reply links to its page: a run of words from one card's title that
-holds a word no other card has ("MSI Thin GF63", "Dell G15"); words all cards share name
-nothing. The photo, price and stock of a product go right under the line that first names
-it, and only products the reply does not name keep a card.
-
-The reply is complete (it passed the answer gate) before it shows, and `typewriter.js`
-then reveals it as if typed: quick for short replies, never more than about two seconds,
-with the cards rising in after it. While a turn runs, one line says what the agent is doing
-("Reading Tunisianet…", "Comparing what I found…") and a shimmer stands in for the reply.
-
-The cart updates by itself: on Tunisianet pages `cart-watch.js` listens to the store's own
-`updateCart` event (add, remove, quantity) and `cart-relay.js` tells the panel, which reads
-the cart again and shows a short "Cart updated" note. Refresh stays as a backup.
-
-**Buy it for me.** The Cart tab keeps delivery details the shopper saves once (only in this
-browser). The agent rechecks the cart, opens Tunisianet's checkout and, in `checkout.js`,
-fills each step (contact details, address, delivery), pressing each step's Continue. It
-stops at payment and shows a review: address, delivery, total and the payment methods the
-page offers. Nothing is ordered until the shopper picks a method and presses **Place
-order**; the terms boxes are ticked only with the consent saved with the details. For card
-payment the bank's secure page opens next and the shopper types the card details there:
-the agent never asks for or types them. When a step needs something the agent does not
-have, it says what and waits for **Continue**.
-
-While the agent works, one grey line says what it is doing ("Searching Tunisianet for…"),
-and a finished turn folds into a quiet "Worked for 24 s · 7 steps" line that opens into a
-plain list. Each product the reply names is a link with a small photo and a "2 799 DT · In
-stock" line; products it does not name are a short plain list.
-
-**On the page.** When an answer ends and the active tab is a Tunisianet listing or search,
-`page-marks.js` dims the product tiles that are not among the answer's products and pins
-"Best pick" / "Alt" badges on the ones that are, matched by product id or URL, never by name.
-"Show on page" beside a product scrolls to its tile and pulses it. It only adds a style and
-badges: it never clicks or changes anything on the site, and it clears on the next message,
-on navigation, or with "Clear highlights".
-
-**Control room.** A full-page view (`control.html`) plays the current or last turn as a pixel
-shop: a robot walks from the desk (model steps) to the shelves (each search or page read, as a
-labelled box), the basket (products that passed drop in, near misses bounce out with what they
-lack) and the register (the reply prints as a receipt). The shopping list on the wall ticks
-each planned part when the reply goes out, and the robot scratches its head when the answer
-gate sends a reply back. Every beat is a recorded event (`story.js`), never an invented one;
-while a turn runs, new events are read every 1.5 s. Under the map: a 4× replay, the funnel
-(searched → matched → read → picked) and the time split (model time against pages and tools).
-Sprites are drawn as code (`pixel-art.js`): no images or fonts are downloaded.
-
-**Technical view** (in the control room) is a flat dashboard in the style of a profiler,
-built from the turn's trace (`dashboard.js` for the data, `dash-view.js` for the drawing):
-
-- the LangGraph loop (Think, Act, Read page, Finish) with curved edges; each edge's thickness
-  and count show how often the run took it, each node its total time, tinted warmer the more
-  time it took;
-- a timeline with lanes for Model, Browser pages, Tools and Answer check, every step a bar
-  as long as it took (a reply the gate sent back is red), hover for seconds and tokens, and
-  a band where pages loaded while the model worked;
-- an inspector: for a model step the exact tool calls and arguments with tokens and time,
-  for a search the query, pages, kept products and near misses with what each lacks, for a
-  product page its price, stock and specs, for the answer check why it sent the reply back,
-  and what the checkpoint changed in the LangGraph state;
-- a checkpoint scrubber over LangGraph's saved checkpoints with 1× and 4× replay: the graph's
-  dot, the timeline cursor and the inspector move together;
-- a decision tree: request → planned parts → searches → products considered, the rejected
-  greyed with what they lack and the picks highlighted with their evidence;
-- Export JSON of the turn.
-
-Each event now records when it ended (`at`, ms since the turn began) and a `detail`: tool
-calls with their arguments, and tokens per model step when Ollama reports them; each
-checkpoint records what it changed. Turns recorded before 0.10.1 still open, with times
-estimated from durations, and the view says so.
-
-## Check the application
-
-Run `python -m pip install -r requirements-dev.txt`, `python -m pytest -q`, and
-`node --test tests/test_extension_worker.mjs tests/test_panel.mjs tests/test_views.mjs` from this directory.
-
-## Team briefs
-
-Start with the four role briefs and the shared requirements and contracts in the [November 16 team brief](docs/monday-2026-11-16/README.md).
-
-| Person | Responsibility | Role brief |
+| Agent | Runs on | What it does |
 | --- | --- | --- |
-| 1 | Coordinator, case state, approval, and recovery | [Agent loop and safety](docs/monday-2026-11-16/docs/person-1-agent-loop-and-safety.md) |
-| 2 | Product research, tool contracts, and sandbox | [Product tools and sandbox](docs/monday-2026-11-16/docs/person-2-tools-and-sandbox.md) |
-| 3 | Verification, evaluation, and threat model | [Verification and evaluation](docs/monday-2026-11-16/docs/person-3-evaluation-and-threat-model.md) |
-| 4 | Integration, observability, and delivery | [Observability and release](docs/monday-2026-11-16/docs/person-4-observability-cli-and-release.md) |
+| **Planner** | model, one call | Turns the message into parts: what to find, category words, budget, must-haves, what it goes with. One part per product to buy; an item wanted along with another ("with its ink", "avec son encre") gets its own part. |
+| **Researcher** | model + code, per part | Searches the store from the plan, retries simpler words, opens the closest category, reads result pages and product pages, and keeps each part's findings apart. |
+| **Optimizer** | code, no model | Ranks every product found by must-haves missed, how far off a missed number is, kind and fit, then budget; picks the best set within the total budget and records each part's Pareto front. |
+| **Writer** | model, one call | Writes the short reply from the picks, in the shopper's language, under the answer check: every part answered, prices read, no ids, no plan labels. |
+| **Critic** | code + at most one model call | Checks the draft before it is sent. The model may flag a claim; only flags the code confirms on the product's own pages count. One rewrite at most. |
 
-The previous implementation is on the local branch `project3-before-rewrite` at `5087c3c`, with its handoffs and release guide.
+## Features
+
+- **Bundles under one budget**: several products in one message, picked together within the total.
+- **Read-only prices**: a price in a reply must appear on a page read in this message (or be the exact sum of two or three of them).
+- **Honest closest matches**: when nothing meets every must-have, the reply says so and names the closest with what it lacks.
+- **English, French and Darija** (Latin letters), answered in the shopper's language.
+- **Linked cards**: each pick is a link with its store photo, price and stock; "Show on page" marks it on an open Tunisianet listing.
+- **Cart and checkout**: read, add and remove on request; **Buy it for me** fills contact, address and delivery, then shows a review and waits for you to choose payment and press **Place order**. Card details are typed only on the bank's own page.
+- **Control room**: a pixel-art replay of the turn, and a **technical view** with one lane per agent, the team graph with how often each move was taken, a checkpoint scrubber for time travel, an inspector showing what each agent took in and gave out, and the optimizer's Pareto chart (price against must-haves missed).
+
+## Requirements
+
+| | |
+| --- | --- |
+| OS | Windows 10 or 11 (the Chrome host is built with the .NET Framework compiler that ships with Windows) |
+| Browser | Google Chrome 116 or later |
+| Model | [Ollama](https://ollama.com) with `qwen3.5:9b` (about 6 GB; runs fully on an 8 GB GPU) |
+| Python | 3.10 or later on `PATH` (tested on 3.12); packages in [`requirements.txt`](requirements.txt) |
+| Node.js | only to run the extension tests |
+
+## Install and run
+
+1. Pull the model and keep Ollama running:
+
+   ```powershell
+   ollama pull qwen3.5:9b
+   ```
+
+2. From this folder, install the backend. It creates `.venv`, installs the requirements,
+   builds the Chrome host, checks that the backend starts, and registers it with Chrome:
+
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\Install-Specialist.ps1
+   ```
+
+   Add `-ResponseModel <installed-model>` to use another Ollama model.
+
+3. Open `chrome://extensions`, turn on **Developer mode**, select **Load unpacked** and choose
+   the [`chrome-extension`](chrome-extension/) folder. After an update, press **Reload** on
+   the extension card instead.
+
+4. Open The Specialist side panel and select **Connect**. Chrome starts the backend itself.
+   Try *"une imprimante wifi avec son encre, budget 800 DT en tout"*.
+
+`start-specialist.pyw` runs the same backend as a standalone local service on
+`http://127.0.0.1:8767` (log in `.specialist/service.log`), for running it outside Chrome.
+Without Ollama, built-in request parsing still answers the shopping phrases it supports.
+
+### Settings
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `SPECIALIST_MODEL` | `qwen3.5:9b` | Ollama model for every step |
+| `SPECIALIST_MODEL_CONTEXT` | `16384` | context window; use `8192` on a smaller GPU |
+| `SPECIALIST_MODEL_TIMEOUT` | `300` | seconds per model step |
+| `SPECIALIST_KEEP_ALIVE` | `-1m` | keeps the model loaded |
+| `SPECIALIST_TOOL_MODEL` | off | a smaller model for steps that only pick a tool |
+
+## Tests and checks
+
+Run these from this folder, with the environment the installer set up (`.\.venv\Scripts\python.exe`).
+
+```powershell
+python -m pip install -r requirements-dev.txt
+python -m pytest -q
+node --test tests/test_extension_worker.mjs tests/test_panel.mjs tests/test_views.mjs tests/capture_journey.mjs
+```
+
+The live checks run the real model (Ollama must be running) against sample pages built like
+Tunisianet's: strict search, six results a page, 27 departments, a cart with delivery.
+
+```powershell
+python -m specialist_agent.agent_check                       # all 32 shopper messages
+python -m specialist_agent.agent_check --only core --repeat 2 # the 7 judged turns, twice
+python -m specialist_agent.agent_check --only bundle          # by tag: core, broad, bundle, darija, fr, en, cart, ...
+python -m specialist_agent.agent_check --only n17             # one scenario, with any turn it follows
+python -m specialist_agent.plan_check                         # the Planner alone, 38 requests
+python -m specialist_agent.critic_check                       # the Critic on 15 wrong and 10 right drafts
+```
+
+Each `agent_check` turn is scored on general checks: answered by the model, prices read,
+no product ids, right language, planned, a fitting product named for every part (or "none
+fits" with the closest), picks within each budget and the total, no guessed specs, under 60 s.
+
+## Results
+
+Version 0.14.1 on the sample store, `qwen3.5:9b` on an RTX 4060 laptop GPU (8 GB). The GPU
+reported a power limit of 93 to 105 W and drew about 67 W (median) while working.
+
+| Check | Result |
+| --- | --- |
+| `agent_check`, all 32 messages | **309 / 312** checks |
+| `agent_check --only bundle` | **85 / 85** |
+| `agent_check --only core --repeat 2` | **66 / 67** and **66 / 67** |
+| `critic_check` | **15 / 15** wrong drafts caught, **0 / 10** false alarms |
+| `plan_check` | **115 / 120** |
+| Turn time | median 7.1 s, slowest 32.5 s on the full run; no turn over 60 s |
+
+These numbers come from the sample store, not the live site: real Tunisianet titles,
+prices and stock change, and timings depend on the GPU and its power limit.
+
+## Project layout
+
+```text
+project 3/
+├── Install-Specialist.ps1    install: Python env, Chrome host, registration
+├── start-specialist.pyw      optional standalone backend service
+├── specialist-host.cs        the small native host Chrome starts
+├── requirements.txt
+├── specialist_agent/
+│   ├── team.py               the team graph: planner, dispatch, researcher, collect, optimizer, writer, critic
+│   ├── planner.py            the Planner
+│   ├── assistant.py          the Researcher loop, its tools and the answer check
+│   ├── optimizer.py          exact picks and Pareto sets
+│   ├── writer.py             the Writer
+│   ├── critic.py             the Critic
+│   ├── tunisianet.py         reading store pages
+│   ├── local_api.py          the local bridge the extension talks to
+│   └── agent_check.py, plan_check.py, critic_check.py
+├── chrome-extension/
+│   ├── panel.*               the side panel (chat, cards, cart, Buy it for me)
+│   ├── control.*             the control room and technical view
+│   ├── dashboard.js          technical view data (lanes, checkpoints, agents, Pareto)
+│   ├── dash-view.js          technical view drawing
+│   └── checkout.js, retailer.js, page-marks.js, ...
+└── tests/                    pytest suites and Node tests
+```
+
+## Single-agent version
+
+The earlier single-agent Specialist (0.9.1, one LangGraph loop) is kept under a tag:
+
+```powershell
+git checkout v0.10.1-single
+```
+
+Despite its name, that tag holds the 0.9.1 single agent that was on `master` before the
+multi-agent version.

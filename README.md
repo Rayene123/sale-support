@@ -8,6 +8,24 @@ explicitly marked as pending in that project report.
 
 This repository contains a FastAPI product-search application and a separate CS496 Project 0 sentiment benchmark. The benchmark classifies 75 short texts as `positive`, `negative`, `neutral`, or `mixed`. It does not use the product database or the earlier SQL evaluation questions.
 
+## Project 3 — The Specialist
+
+A team of local AI agents that shops Tunisianet from a Chrome side panel: a Planner splits
+the request into parts, a Researcher searches the store for each part through the browser,
+an Optimizer picks the best set within the budget in code, a Writer answers in a few lines
+with a linked card per pick, and a Critic checks the draft before it is sent. It runs on
+Windows with Ollama (`qwen3.5:9b`), a LangGraph backend started by Chrome, and the
+extension; it can also fill Tunisianet's checkout and stop before **Place order**.
+
+| Check (sample store, 0.14.1) | Result |
+| --- | --- |
+| All 32 shopper messages | 309 / 312 |
+| Bundles under one budget | 85 / 85 |
+| Core turns, run twice | 66 / 67 and 66 / 67 |
+
+Install, run, tests and the full design are in the [Project 3 README](project%203/README.md).
+The earlier single-agent version is under the tag `v0.10.1-single`.
+
 ## Project 2 — Run the pixel-art library
 
 Clone or download this repository. Install Python 3.11+ and Ollama, and keep
