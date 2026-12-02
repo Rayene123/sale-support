@@ -2,7 +2,7 @@
 
 **A team of local AI agents that shops Tunisianet for you, from a Chrome side panel.**
 
-![Version](https://img.shields.io/badge/version-0.14.1-4f46e5)
+![Version](https://img.shields.io/badge/version-0.15.0-4f46e5)
 ![Platform](https://img.shields.io/badge/platform-Windows-0078d4)
 ![Python](https://img.shields.io/badge/python-3.10%2B-3776ab)
 ![LangGraph](https://img.shields.io/badge/LangGraph-1.x-1c3c3c)
@@ -66,7 +66,7 @@ The cart and checkout are tools the researcher calls only when the shopper asks.
 - **English, French and Darija** (Latin letters), answered in the shopper's language.
 - **Linked cards**: each pick is a link with its store photo, price and stock; "Show on page" marks it on an open Tunisianet listing.
 - **Cart and checkout**: read, add and remove on request; **Buy it for me** fills contact, address and delivery, then shows a review and waits for you to choose payment and press **Place order**. Card details are typed only on the bank's own page.
-- **Control room**: a pixel-art replay of the turn, and a **technical view** with one lane per agent, the team graph with how often each move was taken, a checkpoint scrubber for time travel, an inspector showing what each agent took in and gave out, and the optimizer's Pareto chart (price against must-haves missed).
+- **Control room**: a pixel-art replay of the turn, and a **technical view**: a live graph where the agents are stars and every product seen is a dot. Researchers pull in the dots in budget and throw the rest away, the optimizer gathers the finalists and lights its picks, and a critic catch sends a red stream back to the writer. Agent lanes at the bottom scrub through the turn, and clicking any agent, part or product grows its decision tree (over budget, lacks a must-have, picked or not).
 
 ## Requirements
 
@@ -180,8 +180,9 @@ project 3/
 ├── chrome-extension/
 │   ├── panel.*               the side panel (chat, cards, cart, Buy it for me)
 │   ├── control.*             the control room and technical view
-│   ├── dashboard.js          technical view data (lanes, checkpoints, agents, Pareto)
-│   ├── dash-view.js          technical view drawing
+│   ├── dashboard.js          trace data (times, parts, Pareto, checkpoints)
+│   ├── live-data.js          the live graph's data and decision trees
+│   ├── live-view.js          the live graph (technical view) drawing
 │   └── checkout.js, retailer.js, page-marks.js, ...
 └── tests/                    pytest suites and Node tests
 ```

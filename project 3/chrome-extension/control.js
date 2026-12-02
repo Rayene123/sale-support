@@ -2,7 +2,7 @@
 // Every beat comes from the turn's recorded events (story.js); while a turn
 // runs, new events are read every 1.5 s and played as they arrive.
 
-import { createDashboard } from "./dash-view.js";
+import { createLiveView } from "./live-view.js";
 import { drawSprite } from "./pixel-art.js";
 import { partsAt, storyFromTrace } from "./story.js";
 
@@ -30,15 +30,7 @@ let from = { x: 200, y: 330 };
 let polling = null;
 let traceData = null;
 let turnData = null;
-let playing = null;
-let playSpeed = 1;
-const dashboard = createDashboard($("technical-view"), {
-  onSelect({ index, total }) {
-    $("dash-scrub").max = String(Math.max(0, total - 1));
-    $("dash-scrub").value = String(index);
-    $("dash-pos").textContent = `${index + 1} / ${total}`;
-  },
-});
+const liveView = createLiveView($("technical-view"));
 
 async function send(type, data = {}) {
   const result = await chrome.runtime.sendMessage({ type, ...data });
@@ -284,46 +276,10 @@ function frame(now) {
 
 function renderTechnical() {
   if (!traceData || $("technical-view").hidden) return;
-  const result = dashboard.render(traceData, turnData);
+  const result = liveView.render(traceData, turnData, { running: Boolean(turnData?.pending), key: turnId });
   $("dash-note").textContent = result.estimated ? "Times estimated: this turn was recorded before 0.10.1" : "";
 }
 
-function stopPlaying() {
-  clearInterval(playing);
-  playing = null;
-  $("dash-play").classList.remove("on");
-  $("dash-play").setAttribute("aria-label", "Play the checkpoints");
-}
-
-$("dash-play").addEventListener("click", () => {
-  if (playing) return stopPlaying();
-  if (dashboard.current >= dashboard.count - 1) dashboard.setCheckpoint(0);
-  $("dash-play").classList.add("on");
-  $("dash-play").setAttribute("aria-label", "Pause");
-  playing = setInterval(() => {
-    if (dashboard.current >= dashboard.count - 1) return stopPlaying();
-    dashboard.setCheckpoint(dashboard.current + 1);
-  }, 700 / playSpeed);
-});
-$("dash-speed").addEventListener("click", () => {
-  playSpeed = playSpeed === 1 ? 4 : 1;
-  $("dash-speed").textContent = playSpeed + "×";
-  if (playing) {
-    stopPlaying();
-    $("dash-play").click();
-  }
-});
-$("dash-scrub").addEventListener("input", event => {
-  stopPlaying();
-  dashboard.setCheckpoint(Number(event.target.value), true);
-});
-for (const button of document.querySelectorAll("[data-dash]")) {
-  button.addEventListener("click", () => {
-    for (const other of document.querySelectorAll("[data-dash]")) other.setAttribute("aria-pressed", String(other === button));
-    $("dash-flow-panel").hidden = button.dataset.dash !== "flow";
-    $("dash-tree-panel").hidden = button.dataset.dash !== "tree";
-  });
-}
 $("dash-export").addEventListener("click", () => {
   const blob = new Blob([JSON.stringify({ trace: traceData, turn: turnData }, null, 2)], { type: "application/json" });
   const link = document.createElement("a");
@@ -332,21 +288,14 @@ $("dash-export").addEventListener("click", () => {
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 });
-let resizeTimer;
-addEventListener("resize", () => {
-  clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(() => dashboard.redrawTimeline(), 150);
-});
-
 $("technical").addEventListener("click", () => {
   const on = $("technical").getAttribute("aria-pressed") !== "true";
   $("technical").setAttribute("aria-pressed", String(on));
   $("technical-view").hidden = !on;
   $("map-view").hidden = on;
-  // The technical view is a modern dashboard; the shop keeps its pixel look.
+  // The technical view is a night sky of agents; the shop keeps its pixel look.
   document.body.classList.toggle("tech", on);
   if (on) renderTechnical();
-  else stopPlaying();
 });
 $("replay").addEventListener("click", () => {
   played = 0;

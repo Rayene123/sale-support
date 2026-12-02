@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { workLine } from "../chrome-extension/chat-format.js";
 import { productId, tileMarks } from "../chrome-extension/page-marks.js";
 import { partsAt, storyFromTrace } from "../chrome-extension/story.js";
+import { caption, liveModel, partTree, replyTree, treeFor } from "../chrome-extension/live-data.js";
 import { agentView, checkpoints, decisionTree, edgeCounts, eventTimes, inspect, isTeam, nodeTimes, overlaps, paretoChart, teamBoxes, timelineBars } from "../chrome-extension/dashboard.js";
 
 const STORE = "https://www.tunisianet.com.tn";
@@ -298,4 +299,52 @@ test("the inspector shows each agent's input and output, and the optimizer's Par
   assert.deepEqual(critic.output, ["Check 1: sent back: Laptop B misses a must-have", "Check 2: passed", "flag not confirmed in code: a flag"]);
   // An older single-loop trace has no optimizer chart.
   assert.equal(paretoChart(RECORDED), null);
+});
+
+// ---- live graph -------------------------------------------------------------------
+
+const labels = node => [node.label, ...(node.children || []).map(labels)];
+
+test("the live graph shows only the agents that worked, one researcher per objective", () => {
+  const model = liveModel(TEAM);
+  assert.deepEqual(model.agents.map(agent => agent.key), ["request", "planner", "r:o1", "r:o2", "optimizer", "writer", "critic", "reply"]);
+  assert.deepEqual(model.agents.filter(agent => agent.part).map(agent => agent.name), ["Researcher 1", "Researcher 2"]);
+  const laptop = model.parts[0];
+  // No page counts recorded: what the part kept is all that is known.
+  assert.equal(laptop.counted, false);
+  assert.deepEqual([laptop.query, laptop.inBudget, laptop.pick], ["pc portable", 2, "11"]);
+  assert.deepEqual(laptop.fit, ["11"]);
+  assert.deepEqual(laptop.lack, ["12"]);
+  assert.deepEqual(model.checks.map(check => check.problems.length), [1, 0]);
+  assert.equal(model.total, 2540000);
+  // A one-loop trace is one researcher on the whole message, its products from the search results.
+  const single = liveModel(RECORDED);
+  assert.deepEqual(single.agents.map(agent => agent.key), ["request", "r:whole", "reply"]);
+  assert.deepEqual(single.parts[0].products, ["818", "701", "704"]);
+});
+
+test("page counts become the over-budget branch of a part's decision tree", () => {
+  const trace = structuredClone(TEAM);
+  trace.timeline.splice(5, 0, { name: "page_read", agent: "researcher", objective: "o1", at: 3900, duration_ms: 2, reason: "24 products, 2 in range" });
+  const model = liveModel(trace);
+  const tree = partTree(model, "o1");
+  assert.equal(tree.label, "laptop");
+  const search = tree.children[0];
+  assert.deepEqual([search.label, search.sub], ["⌕ pc portable", "1 page read · 24 products seen"]);
+  assert.deepEqual(search.children.map(child => child.label), ["✗ 22 over budget", "2 in budget"]);
+  const fits = search.children[1].children;
+  assert.deepEqual(fits.map(child => child.label), ["✗ 1 lack a must-have", "1 meet every must-have"]);
+  assert.deepEqual(fits[1].children.map(child => [child.kind, child.id]), [["pick", "11"]]);
+  assert.equal(caption(model, trace.timeline[5])[0], "Researcher 1 reads 24 products, 2 in range");
+});
+
+test("clicking a product shows only its own path; the writer's tree lists drafts and checks in order", () => {
+  const model = liveModel(TEAM);
+  const path = treeFor(model, "product", { id: "12", part: "o1" });
+  assert.deepEqual(labels(path).flat(Infinity), ["laptop", "⌕ pc portable", "2 in budget", "✗ 1 lack a must-have", "Laptop B · 2 900 DT"]);
+  assert.deepEqual(replyTree(model).children.map(step => step.label), ["Draft 1", "✗ Critic: caught a problem", "Draft 2", "✓ Critic: passed", "Reply sent"]);
+  assert.equal(replyTree(model).label, "Bundle · 2 540 DT");
+  const whole = treeFor(model, "request");
+  assert.deepEqual(whole.children.map(child => child.label), ["laptop", "mouse", "Bundle · 2 540 DT"]);
+  assert.deepEqual(treeFor(model, "optimizer").children.map(child => child.label), ["laptop · 1 meet every must-have", "mouse · 1 meet every must-have"]);
 });
