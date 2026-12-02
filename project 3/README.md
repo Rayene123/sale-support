@@ -2,7 +2,7 @@
 
 **A team of local AI agents that shops Tunisianet for you, from a Chrome side panel.**
 
-![Version](https://img.shields.io/badge/version-0.15.0-4f46e5)
+![Version](https://img.shields.io/badge/version-1.0.0-4f46e5)
 ![Platform](https://img.shields.io/badge/platform-Windows-0078d4)
 ![Python](https://img.shields.io/badge/python-3.10%2B-3776ab)
 ![LangGraph](https://img.shields.io/badge/LangGraph-1.x-1c3c3c)
