@@ -33,43 +33,31 @@
       <ol id="log" class="log"></ol>
     </section>
 
-    <section id="technical-view" class="dash" aria-label="Technical view" hidden>
-      <div class="dash-toolbar">
-        <div class="segmented" role="group" aria-label="View">
-          <button type="button" data-dash="flow" aria-pressed="true">Flow and timeline</button>
-          <button type="button" data-dash="tree" aria-pressed="false">Decision tree</button>
+    <section id="technical-view" class="graph" aria-label="Technical view: a live graph of the agent team" hidden>
+      <canvas class="graph-map" aria-label="The agents as stars and the products as dots, replaying this turn"></canvas>
+      <div class="graph-top">
+        <div>
+          <p class="graph-msg"></p>
+          <p class="graph-now" aria-live="polite"></p>
+          <p class="graph-hint">Click any star or dot to open its decision tree</p>
         </div>
-        <div class="transport">
-          <button type="button" id="dash-play" class="ghost" aria-label="Play the checkpoints">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path class="play-icon" d="M8 5v14l11-7z"/></svg>
-          </button>
-          <button type="button" id="dash-speed" class="ghost speed" aria-label="Replay speed">1×</button>
-          <input type="range" id="dash-scrub" min="0" max="0" value="0" aria-label="Checkpoint">
-          <span id="dash-pos" class="num">0 / 0</span>
-        </div>
-        <span class="spacer"></span>
-        <span id="dash-note" class="muted"></span>
-        <button type="button" id="dash-export" class="ghost">Export JSON</button>
+        <div class="graph-stats"><b class="graph-seen">0</b>products seen<br><b class="graph-kept">0</b>still in play</div>
       </div>
-      <div class="dash-body">
-        <div class="dash-main">
-          <div id="dash-flow-panel">
-            <p class="eyebrow">LangGraph · checkpoints from SqliteSaver</p>
-            <svg id="dash-flow" role="img" aria-label="The agent's graph, with how often each edge was taken"></svg>
-            <div class="legend-row"><span><i class="swatch model"></i>Model</span><span><i class="swatch browser"></i>Browser pages</span><span><i class="swatch tools"></i>Tools</span><span><i class="swatch check"></i>Checked or handed on</span><span><i class="swatch step"></i>Code step</span><span><i class="swatch failed"></i>Answer sent back</span><span><i class="swatch overlap"></i>Pages loading while the model works</span></div>
-            <p class="eyebrow">Timeline</p>
-            <div class="timeline-wrap">
-              <svg id="dash-timeline" role="img" aria-label="Every step on a time axis"></svg>
-              <div id="dash-tip" class="tip" hidden></div>
-            </div>
-          </div>
-          <div id="dash-tree-panel" hidden>
-            <p class="eyebrow">Request → parts → searches → products considered</p>
-            <svg id="dash-tree" role="img" aria-label="How the agent narrowed the request down to its picks"></svg>
-          </div>
+      <div class="graph-bottom">
+        <div class="graph-bar">
+          <button type="button" class="play" aria-label="Play">▶</button>
+          <button type="button" data-speed="1" aria-pressed="false">1×</button>
+          <button type="button" data-speed="2" aria-pressed="true">2×</button>
+          <button type="button" data-speed="4" aria-pressed="false">4×</button>
+          <span class="graph-time">0.0 s</span>
+          <span class="spacer"></span>
+          <span id="dash-note" class="graph-note"></span>
+          <button type="button" class="graph-fit">Fit</button>
+          <button type="button" id="dash-export">Export JSON</button>
         </div>
-        <aside id="dash-inspector" class="inspector" aria-live="polite"></aside>
+        <div class="graph-lanes" aria-label="When each agent worked: drag to move through the turn"><canvas></canvas></div>
       </div>
+      <div class="graph-tip" hidden></div>
     </section>
     <p id="error" class="error" role="alert" hidden></p>
   </main>

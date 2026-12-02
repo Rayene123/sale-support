@@ -10,7 +10,7 @@ Own the shopper-facing Chrome side panel and the Control room used to inspect a 
 
 ## Code and checks
 
-Own [panel.js](../../chrome-extension/panel.js), [turn-flow.js](../../chrome-extension/turn-flow.js), [control.js](../../chrome-extension/control.js), [dashboard.js](../../chrome-extension/dashboard.js), and [dash-view.js](../../chrome-extension/dash-view.js). Use [panel tests](../../tests/test_panel.mjs), [dashboard view tests](../../tests/test_views.mjs), and the Chrome journey.
+Own [panel.js](../../chrome-extension/panel.js), [turn-flow.js](../../chrome-extension/turn-flow.js), [control.js](../../chrome-extension/control.js), [dashboard.js](../../chrome-extension/dashboard.js), [live-data.js](../../chrome-extension/live-data.js), and [live-view.js](../../chrome-extension/live-view.js). Use [panel tests](../../tests/test_panel.mjs), [dashboard view tests](../../tests/test_views.mjs), and the Chrome journey.
 
 ## Handoff and demo
 
